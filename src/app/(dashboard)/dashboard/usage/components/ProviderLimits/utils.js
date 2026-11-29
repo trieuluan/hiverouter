@@ -291,7 +291,7 @@ export function calculatePercentage(used, total) {
   if (!used || used < 0) return 100;
   if (used >= total) return 0;
 
-  return Math.round(((total - used) / total) * 100);
+  return ((total - used) / total) * 100;
 }
 
 /**
@@ -303,15 +303,15 @@ export function getRemainingPercentage(quota) {
   if (quota?.percentage !== undefined) {
     // Providers may report the used share; the UI renders the remaining one.
     const value = quota.percentageIsUsed === true ? 100 - quota.percentage : quota.percentage;
-    return Math.max(0, Math.round(value));
+    return Math.max(0, value);
   }
 
   if (quota?.remaining !== undefined) {
-    return Math.max(0, Math.round(quota.remaining));
+    return Math.max(0, quota.remaining);
   }
 
   if (quota?.remainingPercentage !== undefined) {
-    return Math.round(quota.remainingPercentage);
+    return Number(quota.remainingPercentage);
   }
 
   return calculatePercentage(quota?.used, quota?.total);
