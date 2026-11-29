@@ -797,7 +797,7 @@ export default function ProviderLimits() {
     if (!quotas?.length) return false;
     return quotas.some((q) => {
       if (!q.total || q.total <= 0) return false;
-      return Math.round(calculatePercentage(q.used, q.total)) <= DEPLETED_QUOTA_THRESHOLD;
+      return calculatePercentage(q.used, q.total) <= DEPLETED_QUOTA_THRESHOLD;
     });
   };
 

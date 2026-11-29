@@ -93,7 +93,7 @@ export default function QuotaProgressBar({
         <div className="flex items-center gap-1.5">
           <span className="text-xs">{colors.emoji}</span>
           <span className={cn("font-medium", colors.text)}>
-            {remaining.toFixed(2)}%
+            {remaining}%
           </span>
         </div>
       </div>
