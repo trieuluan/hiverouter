@@ -1,67 +1,55 @@
-/**
- * Xiaomi MiMo Token Plan usage — tp- key, region-specific host.
- * No documented quota API: probe likely paths, parse the first usable body,
- * otherwise return a plan-only message so the quota card still renders.
- */
-
 import { proxyAwareFetch } from "../../utils/proxyFetch.js";
 import xiaomiTokenplan from "../../providers/registry/xiaomi-tokenplan.js";
 
 const PLAN = "Xiaomi MiMo Token Plan";
-const PROBE_PATHS = ["/api/user/usage", "/v1/usage", "/v1/dashboard/billing"];
-const NO_API_MESSAGE = "Token Plan chưa có quota API từ upstream";
 
-const num = (...values) => values.find((v) => typeof v === "number" && Number.isFinite(v));
-
-function resolveBase(providerSpecificData) {
-  const { regions, defaultRegion } = xiaomiTokenplan.transport;
-  const region = providerSpecificData?.region;
-  const url = regions[region] || regions[defaultRegion];
-  return new URL(url).origin;
+function parseDate(value) {
+  if (typeof value !== "string") return null;
+  const normalized = value.replace(" ", "T").replace(/Z$/, "");
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?$/.test(normalized)) return null;
+  const date = new Date(`${normalized}Z`);
+  if (!Number.isFinite(date.getTime()) || date.toISOString().slice(0, 19) !== normalized.slice(0, 19)) return null;
+  return date.toISOString();
 }
 
 function parseQuota(body) {
-  const data = body?.data && typeof body.data === "object" ? body.data : body;
-  if (!data || typeof data !== "object") return null;
-  const total = num(data.total, data.limit, data.quota, data.hard_limit_usd);
-  let used = num(data.used, data.usage, data.total_usage);
-  if (used === undefined && total !== undefined) {
-    const remaining = num(data.remaining);
-    if (remaining !== undefined) used = total - remaining;
-  }
-  if (!total || total <= 0 || used === undefined) return null;
-  const remainingPercentage = Math.max(0, Math.min(100, Math.round(((total - used) / total) * 100)));
-  const reset = data.resetAt ?? data.reset_at ?? data.resetDate;
-  const parsed = reset == null ? null : new Date(typeof reset === "number" && reset < 1e12 ? reset * 1000 : reset);
-  const resetAt = parsed && !Number.isNaN(parsed.getTime()) ? parsed.toISOString() : null;
-  return { used, total, remainingPercentage, resetAt, unlimited: false };
+  const { total_credits: total, used_credits: used, remaining_credits: remaining } = body?.quota || {};
+  const start = parseDate(body?.period?.start_at);
+  const end = parseDate(body?.period?.end_at);
+  if (body?.object !== "token_plan" || typeof body.plan_code !== "string" || !body.plan_code.trim() ||
+      ![total, used, remaining].every((value) => typeof value === "number" && Number.isFinite(value) && value >= 0) ||
+      !start || !end || start >= end) return null;
+  return { total, used, remaining, start, end };
 }
 
 export async function getXiaomiTokenplanUsage(apiKey, providerSpecificData = null, proxyOptions = null, fetchImpl = proxyAwareFetch) {
   const key = typeof apiKey === "string" ? apiKey.trim() : "";
   if (!key) return { plan: PLAN, message: "Xiaomi MiMo Token Plan API key missing." };
 
-  const base = resolveBase(providerSpecificData);
+  const { regions, defaultRegion } = xiaomiTokenplan.transport;
+  const region = providerSpecificData?.region;
+  const base = Object.hasOwn(regions, region) ? regions[region] : regions[defaultRegion];
   try {
-    for (const path of PROBE_PATHS) {
-      const response = await fetchImpl(
-        `${base}${path}`,
-        {
-          method: "GET",
-          headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-          signal: AbortSignal.timeout(10000),
-        },
-        proxyOptions,
-      );
-      if (response.status === 401) {
-        return { plan: PLAN, message: "Token Plan key rejected (401). Check key and region." };
-      }
-      if (!response.ok) continue;
-      const quota = parseQuota(await response.json().catch(() => null));
-      if (quota) return { plan: PLAN, quotas: { Plan: quota } };
-    }
-    return { plan: PLAN, message: NO_API_MESSAGE };
-  } catch (error) {
-    return { plan: PLAN, message: `Xiaomi MiMo Token Plan usage error: ${error.message}` };
+    const response = await fetchImpl(`${base}/platform/token_plan`, {
+      method: "GET",
+      headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    }, proxyOptions);
+    if (response.status === 401) return { plan: PLAN, message: "Token Plan key rejected (401). Check key and region." };
+    if (response.status === 403) return { plan: PLAN, message: "Token Plan quota access forbidden (403). Check key and region." };
+    if (!response.ok) return { plan: PLAN, message: `Token Plan quota request failed (HTTP ${response.status}).` };
+    const quota = parseQuota(await response.json().catch(() => null));
+    if (!quota) return { plan: PLAN, message: "Token Plan quota response has an invalid schema." };
+    const name = `Billing credits (${quota.start} – ${quota.end})`;
+    if (quota.total === 0) return { plan: PLAN, message: `${name}: ${quota.used} used / 0 total, ${quota.remaining} remaining.` };
+    return { plan: PLAN, quotas: { Plan: {
+      name, used: quota.used, total: quota.total,
+      percentage: Math.max(0, Math.min(100, Math.round((quota.remaining / quota.total) * 100))),
+      remainingPercentage: Math.max(0, Math.min(100, Math.round((quota.remaining / quota.total) * 100))),
+      unlimited: false,
+    } } };
+  } catch {
+    return { plan: PLAN, message: "Xiaomi MiMo Token Plan quota network error or timeout." };
   }
 }
