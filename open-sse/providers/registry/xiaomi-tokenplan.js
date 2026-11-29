@@ -57,4 +57,5 @@ export default {
     { id: "mimo-v2.5-tts-voiceclone", name: "MiMo V2.5 TTS Voice Clone", kind: "tts" },
     { id: "mimo-v2.5-tts-voicedesign", name: "MiMo V2.5 TTS Voice Design", kind: "tts" },
   ],
+  features: { usage: true, usageApikey: true },
 };
