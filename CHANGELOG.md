@@ -1,3 +1,11 @@
+# v0.5.129 (2026-12-07)
+
+## Fixes & Upstream Sync
+- **Tool Calling / XML Rescue**: Rescue leaked `<tool_call><function=...>` and JSON `<tool_call>` blocks into native `tool_use` / `tool_calls` / Responses `function_call` events across streaming (passthrough & translated SSE) and non-streaming responses (`open-sse/translator/concerns/xmlToolCall.js`, `open-sse/utils/stream.js`).
+- **Claude ToolSearch Compatibility**: Strip Anthropic-only `defer_loading` and `tool_search_tool_*` server pseudo-tools for non-Anthropic upstreams while keeping client `ToolSearch` active (`open-sse/translator/formats/claude.js`, `open-sse/translator/request/claude-to-openai.js`).
+- **History Sanitization**: Convert previously leaked XML `<tool_call>` blocks in assistant conversation history so existing poisoned sessions self-heal without breaking (`open-sse/handlers/chatCore.js`).
+- **Upstream Sync**: Merged `9router` `v0.5.128` into HiveRouter.
+
 # v0.5.128 (2026-12-05) - Upstream 9router Sync
 
 ## Features
