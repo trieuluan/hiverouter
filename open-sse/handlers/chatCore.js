@@ -35,6 +35,7 @@ import { stripUnsupportedModalities } from "../translator/concerns/modality.js";
 import { prefetchRemoteImages } from "../translator/concerns/prefetch.js";
 import { defaultClaudeToolType, shouldDefaultClaudeToolType } from "../translator/concerns/toolCall.js";
 import { resolveSessionId } from "../utils/sessionManager.js";
+import { sanitizeLeakedXmlToolCallsInRequest } from "../translator/concerns/xmlToolCall.js";
 
 /**
  * Core chat handler - shared between SSE and Worker
@@ -181,6 +182,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Expose raw client headers to translators/executors for session-id resolution
   if (credentials) credentials.rawHeaders = clientRawRequest?.headers || {};
+
+  // Strip leaked raw `<tool_call><function=...>` text blocks from historical assistant
+  // turns on non-Anthropic providers so existing poisoned sessions self-heal cleanly.
+  if (provider !== "claude") {
+    sanitizeLeakedXmlToolCallsInRequest(body);
+  }
 
   // Auto-strip media blocks the model can't read (vision/audio/pdf) before translation.
   if (!passthrough) {

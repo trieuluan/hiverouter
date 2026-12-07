@@ -9,6 +9,7 @@ import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLin
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
 import { extractReasoningText } from "../../translator/concerns/reasoning.js";
 import { resolvedModelHeaders } from "../../utils/upstreamHeaders.js";
+import { rescueXmlToolCallsInResponseBody } from "../../translator/concerns/xmlToolCall.js";
 
 // Responses-API providers (e.g. codex) may emit SSE without content-type + use Responses output shape
 const isResponsesProvider = (p) => PROVIDERS[p]?.format === FORMATS.OPENAI_RESPONSES;
@@ -116,7 +117,7 @@ function chatCompletionToResponses(responseBody, customToolNames = null, namespa
  * Parse OpenAI-style SSE text into a single chat completion JSON.
  * Used when provider forces streaming but client wants non-streaming.
  */
-export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
+export function parseSSEToOpenAIResponse(rawSSE, fallbackModel, tools = null) {
   const chunks = [];
   let streamError = null;
 
@@ -183,6 +184,7 @@ export function parseSSEToOpenAIResponse(rawSSE, fallbackModel) {
     choices: [{ index: 0, message, finish_reason: finishReason }]
   };
   if (usage) result.usage = usage;
+  rescueXmlToolCallsInResponseBody(result, tools);
   return result;
 }
 
@@ -304,9 +306,10 @@ export async function handleForcedSSEToJson({ providerResponse, sourceFormat, ta
   }
 
   // Standard Chat Completions SSE path
+  const requestTools = finalBody?.tools || translatedBody?.tools || body?.tools || null;
   try {
     const sseText = await providerResponse.text();
-    const parsed = parseSSEToOpenAIResponse(sseText, model);
+    const parsed = parseSSEToOpenAIResponse(sseText, model, requestTools);
     if (!parsed) return createErrorResult(HTTP_STATUS.BAD_GATEWAY, "Invalid SSE response for non-streaming request");
     if (parsed.error) {
       // Structured error chunks may carry the real upstream status (e.g. the

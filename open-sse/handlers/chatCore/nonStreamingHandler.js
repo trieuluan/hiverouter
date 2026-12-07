@@ -13,6 +13,7 @@ import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
 import { restoreToolNames } from "../../utils/opencodeFingerprint.js";
 import { ROLE, RESPONSES_ITEM } from "../../translator/schema/index.js";
+import { rescueXmlToolCallsInResponseBody } from "../../translator/concerns/xmlToolCall.js";
 
 /**
  * Convert an OpenAI Chat Completions non-streaming response body into the
@@ -284,6 +285,11 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
 
   // Decloak tool_use names once on raw Claude body, before any translation (INPUT side)
   responseBody = decloakToolNames(responseBody, toolNameMap);
+
+  // Rescue leaked `<tool_call><function=...>` text blocks into structured tool_calls / tool_use
+  if (provider !== "claude") {
+    rescueXmlToolCallsInResponseBody(responseBody, finalBody?.tools || translatedBody?.tools || body?.tools);
+  }
 
   const usage = extractUsageFromResponse(responseBody);
   appendLog({ tokens: usage, status: "200 OK" });

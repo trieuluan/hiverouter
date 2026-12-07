@@ -77,14 +77,19 @@ export function claudeToOpenAIRequest(model, body, stream, credentials, opts = {
 
   // Tools
   if (body.tools && Array.isArray(body.tools)) {
-    result.tools = body.tools.map(tool => ({
-      type: OPENAI_BLOCK.FUNCTION,
-      function: {
-        name: tool.name,
-        description: String(tool.description || ""),
-        parameters: tool.input_schema || { type: "object", properties: {} }
-      }
-    }));
+    const mappedTools = body.tools
+      .filter(tool => !(typeof tool?.type === "string" && tool.type.startsWith("tool_search_tool_")))
+      .map(tool => ({
+        type: OPENAI_BLOCK.FUNCTION,
+        function: {
+          name: tool.name,
+          description: String(tool.description || ""),
+          parameters: tool.input_schema || { type: "object", properties: {} }
+        }
+      }));
+    if (mappedTools.length > 0) {
+      result.tools = mappedTools;
+    }
   }
 
   // Tool choice

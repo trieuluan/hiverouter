@@ -10,6 +10,13 @@ import { getOpenAIResponsesEventName, isOpenAIResponsesTerminalEvent, formatInco
 import { dbg, isDebugEnabled } from "./debugLog.js";
 
 import { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER } from "./sseConstants.js";
+import {
+  createXmlToolCallStreamState,
+  interceptOpenAIStreamChunkXmlToolCalls,
+  flushOpenAIStreamXmlToolCalls,
+  interceptClaudeStreamEventXmlToolCalls,
+  flushClaudeStreamXmlToolCalls,
+} from "../translator/concerns/xmlToolCall.js";
 
 export { COLORS, formatSSE };
 export { SSE_DONE, SSE_HEADERS, SSE_HEADERS_NO_BUFFER };
@@ -100,6 +107,162 @@ export function createSSEStream(options = {}) {
   let finalized = false;
   let completionFlushTimer = null;
 
+  const xmlInterceptEnabled = provider !== "claude";
+  const xmlToolState = xmlInterceptEnabled ? createXmlToolCallStreamState(body?.tools) : null;
+  let pendingPassthroughEventLine = null;
+  let skipNextEmptyLine = false;
+
+  const emitClaudePassthroughEvents = (events, controller) => {
+    for (let ev of events || []) {
+      if (!ev) continue;
+      if (toolNameMap?.size) ev = restoreToolNames(ev, toolNameMap);
+      if (ev.delta?.text) {
+        totalContentLength += ev.delta.text.length;
+        accumulatedContent += ev.delta.text;
+      }
+      if (ev.delta?.thinking) {
+        totalContentLength += ev.delta.thinking.length;
+        accumulatedThinking += ev.delta.thinking;
+      }
+      const extracted = extractUsage(ev);
+      if (extracted) usage = mergeUsage(usage, extracted);
+      const output = `event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`;
+      reqLogger?.appendConvertedChunk?.(output);
+      controller.enqueue(sharedEncoder.encode(output));
+      sseEmittedCount++;
+    }
+  };
+
+  const normalizeOpenAIPassthroughChunk = (parsedChunk, forceSerialize = false) => {
+    let parsed = parsedChunk;
+    const idFixed = fixInvalidId(parsed);
+    const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
+
+    let toolNameRestored = false;
+    if (toolNameMap?.size) {
+      const restored = restoreToolNames(parsed, toolNameMap);
+      if (restored !== parsed) {
+        parsed = restored;
+        toolNameRestored = true;
+      }
+    }
+
+    let fieldsInjected = false;
+    if (parsed.choices !== undefined) {
+      if (!parsed.object) { parsed.object = "chat.completion.chunk"; fieldsInjected = true; }
+      if (!parsed.created) { parsed.created = Math.floor(Date.now() / 1000); fieldsInjected = true; }
+    }
+
+    if (parsed.prompt_filter_results !== undefined) {
+      delete parsed.prompt_filter_results;
+      fieldsInjected = true;
+    }
+    if (parsed?.choices) {
+      for (const choice of parsed.choices) {
+        if (choice.content_filter_results !== undefined) {
+          delete choice.content_filter_results;
+          fieldsInjected = true;
+        }
+      }
+    }
+
+    if (liftAliases && parsed?.choices) {
+      for (const choice of parsed.choices) {
+        if (choice?.delta) {
+          const lifted = liftReasoningAliases(choice.delta);
+          if (lifted !== choice.delta) {
+            choice.delta = lifted;
+            fieldsInjected = true;
+          }
+        }
+      }
+    }
+
+    if (parsed?.choices) {
+      for (const choice of parsed.choices) {
+        if (choice.delta?.tool_calls && Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length === 0) {
+          delete choice.delta.tool_calls;
+          fieldsInjected = true;
+        }
+      }
+    }
+
+    if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
+      return { skip: true, output: null, responsesTerminal: false };
+    }
+
+    const delta = parsed.choices?.[0]?.delta;
+    const content = delta?.content;
+    const reasoning = delta?.reasoning_content;
+    if (content && typeof content === "string") {
+      totalContentLength += content.length;
+      accumulatedContent += content;
+    }
+    if (reasoning && typeof reasoning === "string") {
+      totalContentLength += reasoning.length;
+      accumulatedThinking += reasoning;
+    }
+
+    const extracted = extractUsage(parsed);
+    if (extracted) {
+      usage = mergeUsage(usage, extracted);
+    }
+
+    const responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
+
+    let output = null;
+    const isFinishChunk = parsed.choices?.[0]?.finish_reason;
+    if (isFinishChunk && !hasValidUsage(parsed.usage)) {
+      const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
+      parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
+      output = `data: ${JSON.stringify(parsed)}\n`;
+      usage = estimated;
+    } else if (isFinishChunk && usage) {
+      const buffered = addBufferToUsage(usage);
+      parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
+      output = `data: ${JSON.stringify(parsed)}\n`;
+    } else if (forceSerialize || idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored) {
+      output = `data: ${JSON.stringify(parsed)}\n`;
+    }
+
+    return { skip: false, output, responsesTerminal };
+  };
+
+  const emitTranslatedChunk = (upstreamChunk, controller) => {
+    const translated = translateResponse(targetFormat, sourceFormat, upstreamChunk, state);
+
+    if (translated?._openaiIntermediate) {
+      for (const item of translated._openaiIntermediate) {
+        const openaiOutput = formatSSE(item, FORMATS.OPENAI);
+        reqLogger?.appendOpenAIChunk?.(openaiOutput);
+      }
+    }
+
+    if (translated?.length > 0) {
+      for (const item of translated) {
+        if (item === null || item === undefined) continue;
+        if (!hasValuableContent(item, sourceFormat)) {
+          continue;
+        }
+
+        const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
+        if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
+          const estimated = estimateUsage(body, totalContentLength, sourceFormat);
+          item.usage = filterUsageForFormat(estimated, sourceFormat);
+          state.usage = estimated;
+        } else if (state.finishReason && isFinishChunk && state.usage) {
+          const buffered = addBufferToUsage(state.usage);
+          item.usage = filterUsageForFormat(buffered, sourceFormat);
+        }
+
+        const output = formatSSE(item, sourceFormat);
+        reqLogger?.appendConvertedChunk?.(output);
+        controller.enqueue(sharedEncoder.encode(output));
+        sseEmittedCount++;
+      }
+    }
+  };
+
   // Lane quirk: upstream streams thinking under the OpenRouter aliases
   // (`reasoning` / `reasoning_details[]`) instead of reasoning_content — OpenCode
   // Free's MiMo route does. Lift it on every passthrough delta so OpenAI-shaped
@@ -176,134 +339,128 @@ export function createSSEStream(options = {}) {
 
         // Passthrough mode: normalize and forward
         if (mode === STREAM_MODE.PASSTHROUGH) {
+          if (trimmed === "") {
+            if (skipNextEmptyLine) {
+              skipNextEmptyLine = false;
+              continue;
+            }
+            if (pendingPassthroughEventLine) {
+              const evOut = pendingPassthroughEventLine + "\n";
+              pendingPassthroughEventLine = null;
+              reqLogger?.appendConvertedChunk?.(evOut);
+              controller.enqueue(sharedEncoder.encode(evOut));
+            }
+          } else {
+            skipNextEmptyLine = false;
+          }
+
+          if (xmlInterceptEnabled && trimmed.startsWith("event:")) {
+            if (pendingPassthroughEventLine) {
+              const evOut = pendingPassthroughEventLine + "\n";
+              reqLogger?.appendConvertedChunk?.(evOut);
+              controller.enqueue(sharedEncoder.encode(evOut));
+            }
+            pendingPassthroughEventLine = line;
+            continue;
+          }
+
           let output;
           let injectedUsage = false;
           let responsesTerminal = false;
 
           // Upstream already sent the sentinel; flush() must not append a second one.
-          if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") streamDoneSent = true;
+          if (trimmed.startsWith("data:") && trimmed.slice(5).trim() === "[DONE]") {
+            if (pendingPassthroughEventLine) {
+              const evOut = pendingPassthroughEventLine + "\n";
+              pendingPassthroughEventLine = null;
+              reqLogger?.appendConvertedChunk?.(evOut);
+              controller.enqueue(sharedEncoder.encode(evOut));
+            }
+            if (xmlToolState) {
+              emitClaudePassthroughEvents(flushClaudeStreamXmlToolCalls(xmlToolState), controller);
+              for (const extraChunk of flushOpenAIStreamXmlToolCalls(xmlToolState)) {
+                const res = normalizeOpenAIPassthroughChunk(extraChunk, true);
+                if (!res.skip && res.output) {
+                  const frame = res.output + "\n";
+                  reqLogger?.appendConvertedChunk?.(frame);
+                  controller.enqueue(sharedEncoder.encode(frame));
+                }
+              }
+            }
+            streamDoneSent = true;
+          }
 
           if (trimmed.startsWith("data:") && trimmed.slice(5).trim() !== "[DONE]") {
             try {
-              let parsed = JSON.parse(trimmed.slice(5).trim());
+              const parsed = JSON.parse(trimmed.slice(5).trim());
 
-              const idFixed = fixInvalidId(parsed);
-
-              // A fragment that opens a new tool-call index without an id breaks
-              // strict OpenAI-compatible clients. Mint/reuse one before the
-              // chunk reaches the client.
-              const toolCallIdFixed = ensureStreamToolCallIds(parsed, seenToolCallIds);
-
-              // The fingerprint pass renames a colliding caller tool to an alias
-              // (read -> read_client). On this path nothing restored it, so the
-              // client received a call to a tool it never declared and answered
-              // "Model tried to call unavailable tool 'read_client'" (#4986).
-              let toolNameRestored = false;
-              if (toolNameMap?.size) {
-                const restored = restoreToolNames(parsed, toolNameMap);
-                if (restored !== parsed) {
-                  parsed = restored;
-                  toolNameRestored = true;
-                }
-              }
-
-              // Ensure OpenAI-required fields are present on streaming chunks (Letta compat)
-              let fieldsInjected = false;
-              if (parsed.choices !== undefined) {
-                if (!parsed.object) { parsed.object = "chat.completion.chunk"; fieldsInjected = true; }
-                if (!parsed.created) { parsed.created = Math.floor(Date.now() / 1000); fieldsInjected = true; }
-              }
-
-              // Strip Azure-specific non-standard fields from streaming chunks
-              if (parsed.prompt_filter_results !== undefined) {
-                delete parsed.prompt_filter_results;
-                fieldsInjected = true;
-              }
-              if (parsed?.choices) {
-                for (const choice of parsed.choices) {
-                  if (choice.content_filter_results !== undefined) {
-                    delete choice.content_filter_results;
-                    fieldsInjected = true;
-                  }
-                }
-              }
-
-              // Alias lanes: expose thinking as reasoning_content (additive) before
-              // the valuable-content check, so reasoning-only chunks survive.
-              if (liftAliases && parsed?.choices) {
-                for (const choice of parsed.choices) {
-                  if (choice?.delta) {
-                    const lifted = liftReasoningAliases(choice.delta);
-                    if (lifted !== choice.delta) {
-                      choice.delta = lifted;
-                      fieldsInjected = true;
-                    }
-                  }
-                }
-              }
-
-              // Strip empty tool_calls arrays that break AI SDK reasoning tracking.
-              // Some providers (e.g. CodeBuddy CN) include `"tool_calls": []` in
-              // every streaming delta. @ai-sdk/openai-compatible checks
-              // `delta.tool_calls != null` — an empty array passes this check,
-              // causing premature `reasoning-end` on every chunk.
-              if (parsed?.choices) {
-                for (const choice of parsed.choices) {
-                  if (choice.delta?.tool_calls && Array.isArray(choice.delta.tool_calls) && choice.delta.tool_calls.length === 0) {
-                    delete choice.delta.tool_calls;
-                    fieldsInjected = true;
-                  }
-                }
-              }
-
-              if (!hasValuableContent(parsed, FORMATS.OPENAI)) {
+              // Claude SSE passthrough (e.g. xiaomi-tokenplan /anthropic/v1/messages)
+              if (
+                xmlInterceptEnabled
+                && parsed
+                && typeof parsed.type === "string"
+                && parsed.choices === undefined
+                && (parsed.type.startsWith("message_") || parsed.type.startsWith("content_block_"))
+              ) {
+                pendingPassthroughEventLine = null;
+                const events = interceptClaudeStreamEventXmlToolCalls(parsed, xmlToolState);
+                emitClaudePassthroughEvents(events, controller);
+                skipNextEmptyLine = true;
                 continue;
               }
 
-              const delta = parsed.choices?.[0]?.delta;
-              const content = delta?.content;
-              const reasoning = delta?.reasoning_content;
-              if (content && typeof content === "string") {
-                totalContentLength += content.length;
-                accumulatedContent += content;
-              }
-              if (reasoning && typeof reasoning === "string") {
-                totalContentLength += reasoning.length;
-                accumulatedThinking += reasoning;
+              if (pendingPassthroughEventLine) {
+                const evOut = pendingPassthroughEventLine + "\n";
+                pendingPassthroughEventLine = null;
+                reqLogger?.appendConvertedChunk?.(evOut);
+                controller.enqueue(sharedEncoder.encode(evOut));
               }
 
-              const extracted = extractUsage(parsed);
-              if (extracted) {
-                usage = mergeUsage(usage, extracted);
+              if (xmlInterceptEnabled && parsed?.choices !== undefined) {
+                const xmlChunks = interceptOpenAIStreamChunkXmlToolCalls(parsed, xmlToolState);
+                if (xmlChunks.length === 0) {
+                  skipNextEmptyLine = true;
+                  continue;
+                }
+                if (xmlChunks.length > 1 || xmlChunks[0] !== parsed) {
+                  for (const chunkItem of xmlChunks) {
+                    const res = normalizeOpenAIPassthroughChunk(chunkItem, true);
+                    if (res.skip || !res.output) continue;
+                    const frame = res.output + "\n";
+                    reqLogger?.appendConvertedChunk?.(frame);
+                    controller.enqueue(sharedEncoder.encode(frame));
+                    if (res.responsesTerminal) finalizeStream();
+                  }
+                  skipNextEmptyLine = true;
+                  continue;
+                }
               }
 
-              responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);
-
-              const isFinishChunk = parsed.choices?.[0]?.finish_reason;
-              if (isFinishChunk && !hasValidUsage(parsed.usage)) {
-                const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
-                parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
-                output = `data: ${JSON.stringify(parsed)}\n`;
-                usage = estimated;
-                injectedUsage = true;
-              } else if (isFinishChunk && usage) {
-                const buffered = addBufferToUsage(usage);
-                parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
-                output = `data: ${JSON.stringify(parsed)}\n`;
-                injectedUsage = true;
-              } else if (idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored) {
-                output = `data: ${JSON.stringify(parsed)}\n`;
+              const res = normalizeOpenAIPassthroughChunk(parsed, false);
+              if (res.skip) {
+                continue;
+              }
+              responsesTerminal = res.responsesTerminal;
+              if (res.output) {
+                output = res.output;
                 injectedUsage = true;
               }
             } catch {
               // Skip non-JSON data lines silently — don't forward garbage to clients.
               // Upstream providers sometimes return plain-text errors (HTML, rate-limit
               // messages) in the SSE stream that would break downstream JSON decoders.
+              pendingPassthroughEventLine = null;
               continue;
             }
           }
 
           if (!injectedUsage) {
+            if (pendingPassthroughEventLine) {
+              const evOut = pendingPassthroughEventLine + "\n";
+              pendingPassthroughEventLine = null;
+              reqLogger?.appendConvertedChunk?.(evOut);
+              controller.enqueue(sharedEncoder.encode(evOut));
+            }
             if (line.startsWith("data:") && !line.startsWith("data: ")) {
               output = "data: " + line.slice(5) + "\n";
             } else {
@@ -420,42 +577,15 @@ export function createSSEStream(options = {}) {
 
         currentOpenAIResponsesEvent = null;
 
-        // Translate: targetFormat -> openai -> sourceFormat
-        const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
+        // Translate: targetFormat -> openai -> sourceFormat (with XML tool-call rescue)
+        const upstreamChunks = xmlInterceptEnabled && targetFormat === FORMATS.OPENAI
+          ? interceptOpenAIStreamChunkXmlToolCalls(parsed, xmlToolState)
+          : (xmlInterceptEnabled && targetFormat === FORMATS.CLAUDE
+              ? interceptClaudeStreamEventXmlToolCalls(parsed, xmlToolState)
+              : [parsed]);
 
-        // Log OpenAI intermediate chunks (if available)
-        if (translated?._openaiIntermediate) {
-          for (const item of translated._openaiIntermediate) {
-            const openaiOutput = formatSSE(item, FORMATS.OPENAI);
-            reqLogger?.appendOpenAIChunk?.(openaiOutput);
-          }
-        }
-
-        if (translated?.length > 0) {
-          for (const item of translated) {
-            if (item === null || item === undefined) continue;
-            // Filter empty chunks
-            if (!hasValuableContent(item, sourceFormat)) {
-              continue; // Skip this empty chunk
-            }
-
-            // Inject estimated usage if finish chunk has no valid usage
-            const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
-            if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
-              const estimated = estimateUsage(body, totalContentLength, sourceFormat);
-              item.usage = filterUsageForFormat(estimated, sourceFormat); // Filter + already has buffer
-              state.usage = estimated;
-            } else if (state.finishReason && isFinishChunk && state.usage) {
-              // Add buffer and filter usage for client (but keep original in state.usage for logging)
-              const buffered = addBufferToUsage(state.usage);
-              item.usage = filterUsageForFormat(buffered, sourceFormat);
-            }
-
-            const output = formatSSE(item, sourceFormat);
-            reqLogger?.appendConvertedChunk?.(output);
-            controller.enqueue(sharedEncoder.encode(output));
-            sseEmittedCount++;
-          }
+        for (const upstreamChunk of upstreamChunks) {
+          emitTranslatedChunk(upstreamChunk, controller);
         }
 
         // The completion deferral can outlive the upstream: a broken chat upstream
@@ -481,6 +611,23 @@ export function createSSEStream(options = {}) {
         if (remaining) buffer += remaining;
 
         if (mode === STREAM_MODE.PASSTHROUGH) {
+          if (pendingPassthroughEventLine) {
+            const evOut = pendingPassthroughEventLine + "\n";
+            pendingPassthroughEventLine = null;
+            reqLogger?.appendConvertedChunk?.(evOut);
+            controller.enqueue(sharedEncoder.encode(evOut));
+          }
+          if (xmlToolState) {
+            emitClaudePassthroughEvents(flushClaudeStreamXmlToolCalls(xmlToolState), controller);
+            for (const extraChunk of flushOpenAIStreamXmlToolCalls(xmlToolState)) {
+              const res = normalizeOpenAIPassthroughChunk(extraChunk, true);
+              if (!res.skip && res.output) {
+                const frame = res.output + "\n";
+                reqLogger?.appendConvertedChunk?.(frame);
+                controller.enqueue(sharedEncoder.encode(frame));
+              }
+            }
+          }
           // An unterminated trailing "data: [DONE]" is the upstream sentinel: don't
           // forward it raw (it would glue onto the properly framed one appended
           // below, #5592).
@@ -527,23 +674,24 @@ export function createSSEStream(options = {}) {
             const extracted = extractUsage(parsed);
             if (extracted) state.usage = mergeUsage(state.usage, extracted);
 
-            const translated = translateResponse(targetFormat, sourceFormat, parsed, state);
+            const upstreamChunks = xmlInterceptEnabled && targetFormat === FORMATS.OPENAI
+              ? interceptOpenAIStreamChunkXmlToolCalls(parsed, xmlToolState)
+              : (xmlInterceptEnabled && targetFormat === FORMATS.CLAUDE
+                  ? interceptClaudeStreamEventXmlToolCalls(parsed, xmlToolState)
+                  : [parsed]);
 
-            if (translated?._openaiIntermediate) {
-              for (const item of translated._openaiIntermediate) {
-                const openaiOutput = formatSSE(item, FORMATS.OPENAI);
-                reqLogger?.appendOpenAIChunk?.(openaiOutput);
-              }
+            for (const upstreamChunk of upstreamChunks) {
+              emitTranslatedChunk(upstreamChunk, controller);
             }
+          }
+        }
 
-            if (translated?.length > 0) {
-              for (const item of translated) {
-                if (item === null || item === undefined) continue;
-                const output = formatSSE(item, sourceFormat);
-                reqLogger?.appendConvertedChunk?.(output);
-                controller.enqueue(sharedEncoder.encode(output));
-              }
-            }
+        if (xmlToolState) {
+          const trailingXmlChunks = targetFormat === FORMATS.OPENAI
+            ? flushOpenAIStreamXmlToolCalls(xmlToolState)
+            : (targetFormat === FORMATS.CLAUDE ? flushClaudeStreamXmlToolCalls(xmlToolState) : []);
+          for (const extraChunk of trailingXmlChunks) {
+            emitTranslatedChunk(extraChunk, controller);
           }
         }
 

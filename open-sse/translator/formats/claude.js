@@ -727,9 +727,14 @@ export function prepareClaudeRequest(body, provider = null, apiKey = null, conne
           // Anthropic-compatible endpoint (e.g. DeepSeek) requires it to
           // route built-ins like web_search_* correctly. Without a
           // whitelist, preserve prior behaviour and strip `type` so the
-          // tool is normalized to plain Anthropic shape.
-          if (hasWhitelist) return tool;
-          const { type, ...rest } = tool;
+          // tool is normalized to plain Anthropic shape. Always strip
+          // Anthropic-only `defer_loading` for non-Anthropic providers so
+          // gateways like Xiaomi MiMo keep parsing all declared tools.
+          if (hasWhitelist) {
+            const { defer_loading: _defer, ...cleanTool } = tool;
+            return cleanTool;
+          }
+          const { type, defer_loading: _defer, ...rest } = tool;
           return rest;
         });
     }
