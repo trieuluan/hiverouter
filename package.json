@@ -1,6 +1,6 @@
 {
   "name": "hiverouter-app",
-  "version": "0.5.129",
+  "version": "0.5.130",
   "description": "HiveRouter web dashboard",
   "private": true,
   "engines": {

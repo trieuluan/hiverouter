@@ -1,3 +1,9 @@
+# v0.5.130 (2026-12-14)
+
+## Fixes
+- **Embedded OAuth** — Connect or reconnect Claude Code from HiveDeck when sign-in opens in the system browser. The embedded dashboard now receives the callback and refreshes connections automatically.
+- **Session handling** — Each embedded login attempt uses a separate, short-lived relay. Only the initiating dashboard can retrieve its result, once. Dedicated proxy and device-code flows keep their existing behavior.
+
 # v0.5.129 (2026-12-07)
 
 ## Fixes & Upstream Sync
