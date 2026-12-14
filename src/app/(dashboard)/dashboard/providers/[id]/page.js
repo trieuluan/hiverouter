@@ -12,6 +12,7 @@ import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
 import { useCopyToClipboard } from "@/shared/hooks/useCopyToClipboard";
 import { useModelCaps } from "@/shared/hooks/useModelCaps";
 import { translate } from "@/i18n/runtime";
+import { mergeCatalogs } from "@/shared/utils/mergeCodexCatalogs";
 import { fetchSuggestedModels } from "@/shared/utils/providerModelsFetcher";
 import { applyQoderModelNames, getProviderCustomModelRows } from "@/shared/utils/providerCustomModels";
 import ModelRow from "./ModelRow";
@@ -36,7 +37,7 @@ const MCODE_LEASE_PROVIDERS = new Set(["minimax-code", "minimax-code-global"]);
 // Providers whose registry list is only an offline fallback: the dashboard
 // renders the live per-connection catalog from GET /api/providers/[id]/models
 // when one resolves, and falls back to the static rows otherwise.
-const LIVE_MODEL_CATALOG_PROVIDERS = new Set(["cursor", "zed", "claude", "commandcode", "antigravity"]);
+const LIVE_MODEL_CATALOG_PROVIDERS = new Set(["codex", "cursor", "zed", "claude", "commandcode", "antigravity"]);
 
 const AUTO_PING_SETTINGS_KEYS = {
   claude: "claudeAutoPing",
@@ -173,6 +174,9 @@ export default function ProviderDetailPage() {
   // login modal or a server-side proxy that saves the connection itself are not wired yet.
   const supportsReconnect = isOAuth && !RECONNECT_UNSUPPORTED_PROVIDERS.has(providerId);
   const isFreeNoAuth = !!FREE_PROVIDERS[providerId]?.noAuth;
+  const [catalogRevision, setCatalogRevision] = useState(0);
+  const syncedRevision = useRef(0);
+  const [syncingCatalog, setSyncingCatalog] = useState(false);
   const staticModels = getModelsByProviderId(providerId);
   const models = LIVE_MODEL_CATALOG_PROVIDERS.has(providerId) && liveModels.length > 0
     ? liveModels
@@ -503,6 +507,31 @@ export default function ProviderDetailPage() {
       return;
     }
 
+    if (providerId === "codex") {
+      let cancelled = false;
+      const active = connections.filter(c => c.isActive !== false && c.provider === "codex");
+      const sync = async (refresh) => {
+        setSyncingCatalog(true);
+        const catalogs = await Promise.all(active.map(async c => {
+          const enabled = c.providerSpecificData?.enabledModels;
+          try {
+            const res = await fetch(`/api/providers/${c.id}/models${refresh ? "?refresh=1" : ""}`, { cache: "no-store" });
+            if (res.ok) return { ...await res.json(), enabled };
+          } catch { /* Fall back for this account only. */ }
+          return { models: [], enabled };
+        }));
+        if (cancelled) return;
+        setLiveModels(mergeCatalogs(catalogs, getModelsByProviderId("codex")));
+        setLiveModelsError(catalogs.some(c => !c.models?.length)
+          ? "Some Codex catalogs are unavailable. Showing built-in models for those connections." : null);
+        setSyncingCatalog(false);
+      };
+      sync(catalogRevision !== syncedRevision.current);
+      syncedRevision.current = catalogRevision;
+      const timer = setInterval(() => { if (!document.hidden) sync(false); }, 300000);
+      return () => { cancelled = true; clearInterval(timer); };
+    }
+
     const connection = connections.find((item) => item.isActive !== false);
     if (!connection?.id) {
       setLiveModels([]);
@@ -534,7 +563,7 @@ export default function ProviderDetailPage() {
       });
 
     return () => { cancelled = true; };
-  }, [providerId, connections]);
+  }, [providerId, connections, catalogRevision]);
 
   // Fetch suggested models from provider's public API (if configured)
   useEffect(() => {
@@ -1887,7 +1916,13 @@ export default function ProviderDetailPage() {
             })()}
           </div>
         )}
-        {providerId === "zed" && !!liveModelsError && (
+        {providerId === "codex" && connections.length > 0 && (
+          <Button size="sm" variant="secondary" icon="refresh" disabled={syncingCatalog}
+            onClick={() => setCatalogRevision(v => v + 1)}>
+            {syncingCatalog ? "Syncing models…" : "Sync models"}
+          </Button>
+        )}
+        {["zed", "codex"].includes(providerId) && !!liveModelsError && (
           <p className="text-xs text-red-500 mb-3 break-words">{liveModelsError}</p>
         )}
         {renderModelsSection()}
@@ -1986,6 +2021,7 @@ export default function ProviderDetailPage() {
       {!isCompatible && (
         <AddCustomModelModal
           isOpen={showAddCustomModel}
+          codexConnections={providerId === "codex" ? connections.filter(c => c.isActive !== false) : []}
           providerAlias={providerStorageAlias}
           providerDisplayAlias={providerDisplayAlias}
           onSave={async (modelId, type, caps, transport) => {

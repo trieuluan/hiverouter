@@ -1,3 +1,4 @@
+import { getConsistentMachineId } from "@/shared/utils/machineId";
 import "open-sse/index.js";
 
 import {
@@ -8,7 +9,8 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
-import { getSettings } from "@/lib/localDb";
+import { getSettings, getProviderConnections } from "@/lib/localDb";
+import { codexCatalog, codexClientVersion } from "@/lib/codexCatalog";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
 import { DEFAULT_HEADROOM_URL } from "@/lib/headroom/detect";
@@ -275,16 +277,28 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   const userAgent = request?.headers?.get("user-agent") || "";
 
   // Try with available accounts (fallback on errors)
+  const pin = provider === "codex" && request?.headers?.get("x-9r-codex-test");
+  const testConnectionId = pin && request.headers.get("x-9r-cli-token") === await getConsistentMachineId("9r-cli-auth") ? pin : null;
+  // Keep catalog I/O outside the shared account-selection mutex.
+  if (provider === "codex") {
+    const pool = await getProviderConnections({ provider, isActive: true });
+    const candidates = testConnectionId ? pool.filter(c => c.id === testConnectionId) : pool;
+    await Promise.all(candidates.filter(c => candidates.length > 1 || Number(c.errorCode) === 400)
+      .map(c => codexCatalog(c)));
+  }
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
 
   while (true) {
-    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model });
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: requestedModel || model, testConnectionId });
 
     // All accounts unavailable
     if (!credentials || credentials.allRateLimited) {
+      if (provider === "codex" && lastStatus === 400 && lastError === "model_not_in_accessible_catalog") {
+        return errorResponse(400, `Codex does not list ${model} for the tested connection(s). Sync models or select another connection. (model_not_in_accessible_catalog)`);
+      }
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = HTTP_STATUS.SERVICE_UNAVAILABLE;
@@ -301,6 +315,13 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
     // Account selection shown in the unified "▶" line (acc:...)
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
+
+    if (provider === "codex") {
+      const { models } = await codexCatalog(refreshedCredentials);
+      const base = model.replace(/\([^()]+\)$/, "").replace(/-review$/, "").replace(/\[1m\]$/, "");
+      refreshedCredentials.codexModel = models.find(m => m.id === base);
+      refreshedCredentials.codexVersion = await codexClientVersion();
+    }
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
     if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
@@ -363,6 +384,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     });
 
     if (result.success) return result.response;
+
+    // A catalog miss affects only this model and account, not the account's quota.
+    if (provider === "codex" && result.status === 400 &&
+        /model_not_in_accessible_catalog|not supported when using Codex with a ChatGPT account/i.test(result.error)) {
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = "model_not_in_accessible_catalog";
+      lastStatus = 400;
+      continue;
+    }
 
     // A request-scoped Claude failure (model-level 429, entitlement refusal,
     // transport error) belongs to this request. Rotating accounts or cooling

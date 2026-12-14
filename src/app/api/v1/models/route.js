@@ -1,3 +1,5 @@
+import { codexCatalog } from "@/lib/codexCatalog";
+import { mergeCatalogs } from "@/shared/utils/mergeCodexCatalogs";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind } from "@/shared/constants/models";
 import {
   ALIAS_TO_ID,
@@ -530,6 +532,16 @@ export async function buildModelsList(kindFilter, options = {}) {
           )
         : providerModels.map((model) => model.id);
 
+      const codexMetadata = new Map();
+      if (providerId === "codex") {
+        const catalogs = await Promise.all(connections.filter(c => c.provider === "codex").map(async c => ({
+          enabled: c.providerSpecificData?.enabledModels,
+          models: skipDynamicFetch ? [] : (await codexCatalog(c)).models,
+        })));
+        for (const m of mergeCatalogs(catalogs, providerModels)) codexMetadata.set(m.id, m);
+        rawModelIds = [...codexMetadata.keys()];
+      }
+
       if (isCompatibleProvider && rawModelIds.length === 0 && !skipDynamicFetch) {
         rawModelIds = await fetchCompatibleModelIds(conn);
       }
@@ -639,7 +651,13 @@ export async function buildModelsList(kindFilter, options = {}) {
         const liveCaps = liveCapabilitiesById.get(modelId);
         const serviceCaps = capabilitiesFromServiceKind(customKind || liveKind);
         const caps = liveCaps || serviceCaps || (kind === LLM_KIND ? getCapabilitiesForModel(providerId, modelId, catalogProvider) : null);
-        if (caps) model.capabilities = caps;
+        const meta = codexMetadata.get(modelId);
+        if (caps) model.capabilities = meta ? {
+          ...caps,
+          ...(meta.contextLength && { contextWindow: meta.contextLength }),
+          ...(typeof meta.isVL === "boolean" && { vision: meta.isVL }),
+          ...(meta.thinkingLevels?.length && { reasoning: true }),
+        } : caps;
         // Token limits under the snake_case names the OpenAI/OpenRouter
         // convention uses. `capabilities.contextWindow` is camelCase and nested,
         // so clients matching context_length find nothing, fall back to guessing
@@ -648,7 +666,7 @@ export async function buildModelsList(kindFilter, options = {}) {
         // Emitted at top level because not every client recurses into nested
         // objects; the camelCase `capabilities` block stays for compatibility.
         if (kind === LLM_KIND || allowAsLlm) {
-          let contextWindow = caps?.contextWindow;
+          let contextWindow = model.capabilities?.contextWindow;
           let maxOutput = caps?.maxOutput;
           // Live-catalog and service-kind capabilities are usually partial
           // (often just { tools: true }), so fill the gaps from the static
@@ -663,7 +681,7 @@ export async function buildModelsList(kindFilter, options = {}) {
           // Selectable reasoning levels (the set the dashboard picker shows) so clients
           // can build their effort selector from the gateway instead of keeping a
           // per-model table. Omitted when the model has no reasoning.
-          const thinkingLevels = getThinkingLevels(providerId, modelId);
+          const thinkingLevels = meta?.thinkingLevels || getThinkingLevels(providerId, modelId);
           if (Array.isArray(thinkingLevels) && thinkingLevels.length > 0) model.thinking_levels = thinkingLevels;
         }
         models.push(model);

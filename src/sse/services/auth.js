@@ -1,3 +1,4 @@
+import { catalogPreference, staleCatalogLock } from "@/lib/codexCatalog";
 import { getProviderConnections, validateApiKey, updateProviderConnection, getSettings, getProxyPools } from "@/lib/localDb";
 import { resolveConnectionProxyConfig, pickProxyPoolId } from "@/lib/network/connectionProxy";
 import { formatRetryAfter, checkFallbackError, isModelLockActive, buildModelLockUpdate, getEarliestModelLockUntil } from "open-sse/services/accountFallback.js";
@@ -28,8 +29,8 @@ function githubMonthlyResetMs(status, errorText, provider) {
  * @param {string|null} model - Model name for per-model rate limit filtering
  */
 export async function getProviderCredentials(provider, excludeConnectionIds = null, model = null, options = {}) {
-  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
   const providerId = resolveProviderId(provider);
+  const credentials = await selectProviderCredentials(provider, excludeConnectionIds, model, options);
   if (!credentials?.allRateLimited || providerId !== "codex") return credentials;
 
   // A Codex usage limit can be reset outside 9router (for example a reset
@@ -86,7 +87,10 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       };
     }
 
-    const connections = await getProviderConnections({ provider: providerId, isActive: true });
+    let connections = await getProviderConnections({ provider: providerId, isActive: true });
+    if (providerId === "codex" && options.testConnectionId) {
+      connections = connections.filter(c => c.id === options.testConnectionId);
+    }
     log.debug("AUTH", `${provider} | total connections: ${connections.length}, excludeIds: ${excludeSet.size > 0 ? [...excludeSet].join(",") : "none"}, model: ${model || "any"}`);
 
     if (connections.length === 0) {
@@ -101,10 +105,12 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
     const azurePoolOwnsModel = isAzureDeployment && connections.some((conn) =>
       getAzureDeploymentPool(conn.providerSpecificData).includes(model));
 
+    const lockedForModel = c => isModelLockActive(c, model) &&
+      !(providerId === "codex" && staleCatalogLock(c, model));
     // Filter out model-locked, excluded, and Antigravity quota-exhausted connections.
-    const availableConnections = connections.filter(c => {
+    let availableConnections = connections.filter(c => {
       if (excludeSet.has(c.id)) return false;
-      if (isModelLockActive(c, model)) return false;
+      if (lockedForModel(c)) return false;
       if (isAzureDeployment) {
         const data = c.providerSpecificData;
         if (data?.deploymentMode === "pool" && !getAzureDeploymentPool(data).includes(model)) return false;
@@ -125,10 +131,13 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
       return true;
     });
 
+    if (providerId === "codex" && model && !preferredConnectionId) {
+      availableConnections = catalogPreference(availableConnections, model);
+    }
     log.debug("AUTH", `${provider} | available: ${availableConnections.length}/${connections.length}`);
     connections.forEach(c => {
       const excluded = excludeSet.has(c.id);
-      const locked = isModelLockActive(c, model);
+      const locked = lockedForModel(c);
       if (excluded || locked) {
         const lockUntil = getEarliestModelLockUntil(c);
         log.debug("AUTH", `  → ${c.id?.slice(0, 8)} | ${excluded ? "excluded" : ""} ${locked ? `modelLocked(${model}) until ${lockUntil}` : ""}`);
@@ -137,7 +146,7 @@ async function selectProviderCredentials(provider, excludeConnectionIds = null, 
 
     if (availableConnections.length === 0) {
       // Find earliest persistent lock or lazy Antigravity quota-cache reset for retry timing.
-      const lockedConns = connections.filter(c => isModelLockActive(c, model));
+      const lockedConns = connections.filter(c => lockedForModel(c));
       const expiries = lockedConns.map(c => getEarliestModelLockUntil(c)).filter(Boolean);
       if (isAntigravity && model && antigravityQuotaCache) {
         connections.forEach((c) => {

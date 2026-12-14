@@ -18,7 +18,7 @@ import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js"
 import { resolveCommandCodeModels } from "open-sse/services/commandcodeModels.js";
 import { getCapabilitiesForModel } from "open-sse/providers/capabilities.js";
 import { getThinkingLevels } from "open-sse/providers/thinkingLevels.js";
-import codexProvider from "open-sse/providers/registry/codex.js";
+import { codexCatalog } from "@/lib/codexCatalog";
 
 /**
  * Fill in what the provider omitted, in the field names the pickers already read.
@@ -37,7 +37,7 @@ const withModelCapabilities = (provider, models) => {
     if (!id) return model;
 
     const caps = getCapabilitiesForModel(provider, id);
-    const levels = getThinkingLevels(provider, id);
+    const levels = model.thinkingLevels || getThinkingLevels(provider, id);
 
     return {
       ...model,
@@ -50,9 +50,6 @@ const withModelCapabilities = (provider, models) => {
 };
 
 const GEMINI_CLI_MODELS_URL = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
-
-// Model discovery must identify as the same Codex CLI version as inference.
-const CODEX_MODELS_URL = `https://chatgpt.com/backend-api/codex/models?client_version=${codexProvider.transport.cliVersion}`;
 
 const parseOpenAIStyleModels = (data) => {
   if (Array.isArray(data)) return data;
@@ -81,27 +78,6 @@ const parseGeminiCliModels = (data) => {
 
   return [];
 };
-
-const appendCodexReviewModels = (models) => models.flatMap((model) => {
-  const id = model?.id || model?.slug || model?.model || model?.name;
-  if (!id) return [];
-  const name = model?.display_name || model?.displayName || model?.name || id;
-  const normalized = { ...model, id, name };
-  const isChatModel = (model?.type || "llm") !== "image" && !id.toLowerCase().includes("embed");
-  if (!isChatModel || id.endsWith("-review")) return [normalized];
-  return [
-    normalized,
-    {
-      ...normalized,
-      id: `${id}-review`,
-      name: `${name} Review`,
-      upstreamModelId: id,
-      quotaFamily: "review",
-    },
-  ];
-});
-
-const parseCodexModels = (data) => appendCodexReviewModels(parseOpenAIStyleModels(data));
 
 const createOpenAIModelsConfig = (url) => ({
   url,
@@ -242,20 +218,19 @@ const PROVIDER_MODELS_CONFIG = {
     parseResponse: (data) => data.models || []
   },
   codex: {
-    customResolver: buildOAuthResolver({
-      refreshFn: (conn) => refreshCodexToken(conn.refreshToken),
-      fetchFn: (token) => fetch(CODEX_MODELS_URL, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "Accept": "application/json",
-          "Authorization": `Bearer ${token}`,
-          "originator": "codex_cli_rs"
-        }
-      }),
-      parseFn: parseCodexModels,
-      errorLabel: "Failed to fetch Codex models"
-    })
+    customResolver: (connection, request) => codexCatalog(connection, {
+      refresh: new URL(request.url).searchParams.get("refresh") === "1",
+      renew: async (conn) => {
+        const tokens = await refreshCodexToken(conn.refreshToken);
+        if (!tokens?.accessToken) return;
+        await updateProviderCredentials(conn.id, {
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken || conn.refreshToken,
+          expiresIn: tokens.expiresIn,
+        });
+        return tokens.accessToken;
+      },
+    }),
   },
   antigravity: {
     // Live per-account catalog. fetchAvailableModels returns an object map
@@ -704,7 +679,7 @@ export async function GET(request, { params }) {
 
     // Config-driven custom resolver path (OAuth refresh, non-OpenAI shape, etc.)
     if (typeof config.customResolver === "function") {
-      const result = await config.customResolver(connection);
+      const result = await config.customResolver(connection, request);
       if (result.error) {
         return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }

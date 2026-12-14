@@ -1,3 +1,4 @@
+import { codexCatalog } from "@/lib/codexCatalog";
 import { NextResponse } from "next/server";
 import { getProviderConnectionById } from "@/lib/localDb";
 import { getProviderModels, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
@@ -7,7 +8,7 @@ import { pingModelByKind } from "@/app/api/models/test/ping";
 
 /**
  * POST /api/providers/[id]/test-models
- * id = connectionId — used only to resolve provider + model list.
+ * Codex chat probes must use the same connection as catalog discovery.
  * Actual requests go through the internal endpoint that matches each model kind.
  */
 export async function POST(request, { params }) {
@@ -20,9 +21,17 @@ export async function POST(request, { params }) {
 
     const providerId = connection.provider;
     const isCompatible = isOpenAICompatibleProvider(providerId) || isAnthropicCompatibleProvider(providerId);
+    const pin = providerId === "codex" ? id : undefined;
     const alias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
 
     let models = getProviderModels(alias);
+
+    if (providerId === "codex") {
+      const catalog = await codexCatalog(connection);
+      if (catalog.models.length) models = catalog.models.filter(m => !m.quotaFamily);
+      const enabled = connection.providerSpecificData?.enabledModels;
+      if (Array.isArray(enabled) && enabled.length) models = models.filter(m => enabled.includes(m.id));
+    }
 
     const baseUrl = `http://127.0.0.1:${process.env.PORT || UPDATER_CONFIG.appPort}`;
 
@@ -45,13 +54,13 @@ export async function POST(request, { params }) {
     // This prevents race condition where multiple requests concurrently refresh the same token.
     const [first, ...rest] = models;
     const firstKind = first.kind || first.type || "llm";
-    const firstResult = await pingModelByKind(`${alias}/${first.id}`, firstKind, baseUrl);
+    const firstResult = await pingModelByKind(`${alias}/${first.id}`, firstKind, baseUrl, pin);
     const results = [{ modelId: first.id, name: first.name || first.id, ...firstResult }];
 
     if (rest.length > 0) {
       const restResults = await Promise.all(
         rest.map(async (model) => {
-          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl);
+          const result = await pingModelByKind(`${alias}/${model.id}`, model.kind || model.type || "llm", baseUrl, pin);
           return { modelId: model.id, name: model.name || model.id, ...result };
         })
       );

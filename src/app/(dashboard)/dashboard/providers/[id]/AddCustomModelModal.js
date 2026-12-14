@@ -7,8 +7,9 @@ import { CAPACITY_META, STT_TRANSPORT_META, STT_TRANSPORTS } from "@/shared/cons
 
 const defaultCaps = () => Object.fromEntries(Object.keys(CAPACITY_META).map((key) => [key, false]));
 
-export default function AddCustomModelModal({ isOpen, providerAlias, providerDisplayAlias, onSave, onClose }) {
+export default function AddCustomModelModal({ isOpen, providerAlias, providerDisplayAlias, codexConnections = [], onSave, onClose }) {
   const [modelId, setModelId] = useState("");
+  const [connectionId, setConnectionId] = useState("");
   const [caps, setCaps] = useState(defaultCaps);
   const [modelType, setModelType] = useState("llm");
   const [testStatus, setTestStatus] = useState(null); // null | "testing" | "ok" | "error"
@@ -19,7 +20,7 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
 
   // Reset state when modal opens
   useEffect(() => {
-    if (isOpen) { setModelId(""); setCaps(defaultCaps()); setModelType("llm"); setTransport(""); setTestStatus(null); setTestError(""); }
+    if (isOpen) { setConnectionId(""); setModelId(""); setCaps(defaultCaps()); setModelType("llm"); setTransport(""); setTestStatus(null); setTestError(""); }
   }, [isOpen]);
 
   // Strip provider's own alias prefix (e.g. "cc/model" -> "model" for cc provider)
@@ -37,7 +38,7 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
       const res = await fetch("/api/models/test", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ model: `${providerAlias}/${cleanId}`, kind: modelType }),
+        body: JSON.stringify({ model: `${providerAlias}/${cleanId}`, kind: modelType, connectionId: modelType === "llm" && connectionId || undefined }),
       });
       const data = await res.json();
       setTestStatus(data.ok ? "ok" : "error");
@@ -85,6 +86,18 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
             ? "Chat models appear in this provider's Available Models."
             : "Audio transcription models use /v1/audio/transcriptions."}
         />
+        {modelType === "llm" && codexConnections.length > 0 && (
+          <Select
+            label="Test connection"
+            value={connectionId}
+            options={[
+              { value: "", label: "Automatic" },
+              ...codexConnections.map(c => ({ value: c.id, label: c.displayName || c.name || c.email || c.id.slice(0, 8) })),
+            ]}
+            onChange={e => { setConnectionId(e.target.value); setTestStatus(null); setTestError(""); }}
+            disabled={saving || testStatus === "testing"}
+          />
+        )}
         <div>
           <label className="text-sm font-medium mb-1.5 block">Model ID</label>
           <div className="flex gap-2">
@@ -172,6 +185,7 @@ export default function AddCustomModelModal({ isOpen, providerAlias, providerDis
 }
 
 AddCustomModelModal.propTypes = {
+  codexConnections: PropTypes.array,
   isOpen: PropTypes.bool.isRequired,
   providerAlias: PropTypes.string.isRequired,
   providerDisplayAlias: PropTypes.string.isRequired,
