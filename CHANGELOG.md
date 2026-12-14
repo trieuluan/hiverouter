@@ -1,3 +1,10 @@
+# v0.5.131 (2026-12-14)
+
+## Fixes
+- **Codex model discovery** — Sync available models per account every five minutes or on demand with **Sync models**. Select a connection when testing a custom model.
+- **Request routing** — Prefer accounts that list the requested model and use their advertised reasoning levels, context window and Responses Lite settings. Includes support for GPT-6.3 Astra.
+- **Error handling** — Stop treating Codex catalog misses as quota cooldowns. Recover an old catalog lock when the same account confirms model access.
+
 # v0.5.130 (2026-12-14)
 
 ## Fixes
