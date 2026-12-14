@@ -1,3 +1,4 @@
+import { registerRelay, takeRelay } from "@/lib/oauth/embeddedRelay";
 import crypto from "crypto";
 import { NextResponse } from "next/server";
 import {
@@ -157,7 +158,10 @@ export async function GET(request, { params }) {
         try { const p = new URL(redirectUri).port; if (p) meta.nativeAppPort = p; } catch { /* ignore */ }
       }
       const authData = await generateAuthData(provider, redirectUri, Object.keys(meta).length ? meta : undefined);
-      return NextResponse.json(authData);
+      if (searchParams.get("embedded") === "1") {
+        authData.relaySecret = registerRelay(provider, authData);
+      }
+      return NextResponse.json(authData, { headers: { "Cache-Control": "no-store" } });
     }
 
     if (action === "start-proxy") {
@@ -344,6 +348,13 @@ export async function POST(request, { params }) {
       body = await request.json();
     } catch {
       return NextResponse.json({ error: "Invalid or empty request body" }, { status: 400 });
+    }
+
+    if (action === "relay-result") {
+      const result = takeRelay(provider, body || {});
+      return NextResponse.json(result || {}, {
+        status: result ? 200 : 404, headers: { "Cache-Control": "no-store" },
+      });
     }
 
     if (action === "lease-connect") {

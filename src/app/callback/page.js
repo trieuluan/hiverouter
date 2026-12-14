@@ -26,67 +26,85 @@ function CallbackContent() {
       fullUrl: window.location.href,
     };
 
-    let relayed = false;
-
-    // Trusted origins that may receive this callback. The OAuth code/state
-    // must only be relayed to the dashboard window we expect to be the opener
-    // (same origin) or the Codex helper that listens on a fixed loopback port.
-    // Any other origin is treated as hostile (drive-by attacker that opened
-    // the popup against the well-known redirect_uri to phish the code).
-    const expectedOrigins = [
-      window.location.origin, // Same origin (for most providers)
-      "http://localhost:1455", // Codex specific port
-    ];
-
-    // Method 1: postMessage to opener (popup mode)
-    // Send once per expected origin. The browser delivers the message only
-    // when the opener's origin matches the targetOrigin we pass — using "*"
-    // here would leak the code/state to any opener (e.g. an attacker page
-    // that opened this URL in a popup), so iterate over the allowlist.
-    if (window.opener) {
-      for (const origin of expectedOrigins) {
-        try {
-          window.opener.postMessage({ type: "oauth_callback", data: callbackData }, origin);
-          relayed = true;
-        } catch (e) {
-          console.log("postMessage failed:", e);
+    let cancelled = false;
+    async function relay() {
+      if (state && (code || error) && location.hostname === "localhost") {
+        const result = await fetch("/callback/relay", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ code, state, error }), referrerPolicy: "no-referrer",
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        if (cancelled) return;
+        if (result?.status === 204) {
+          window.history.replaceState(window.history.state, "", location.pathname);
+          setStatus(error ? "denied" : "delivered");
+          return;
         }
       }
+      fallback();
     }
+    function fallback() {
+      // Trusted origins that may receive this callback. The OAuth code/state
+      // must only be relayed to the dashboard window we expect to be the opener
+      // (same origin) or the Codex helper that listens on a fixed loopback port.
+      // Any other origin is treated as hostile (drive-by attacker that opened
+      // the popup against the well-known redirect_uri to phish the code).
+      const expectedOrigins = [
+        window.location.origin, // Same origin (for most providers)
+        "http://localhost:1455", // Codex specific port
+      ];
 
-    // Method 2: BroadcastChannel (same origin tabs)
-    try {
-      const channel = new BroadcastChannel("oauth_callback");
-      channel.postMessage(callbackData);
-      channel.close();
-      relayed = true;
-    } catch (e) {
-      console.log("BroadcastChannel failed:", e);
+      // Method 1: postMessage to opener (popup mode)
+      // Send once per expected origin. The browser delivers the message only
+      // when the opener's origin matches the targetOrigin we pass — using "*"
+      // here would leak the code/state to any opener (e.g. an attacker page
+      // that opened this URL in a popup), so iterate over the allowlist.
+      if (window.opener) {
+        for (const origin of expectedOrigins) {
+          try {
+            window.opener.postMessage({ type: "oauth_callback", data: callbackData }, origin);
+          } catch (e) {
+            console.log("postMessage failed:", e);
+          }
+        }
+      }
+
+      // Method 2: BroadcastChannel (same origin tabs)
+      try {
+        const channel = new BroadcastChannel("oauth_callback");
+        channel.postMessage(callbackData);
+        channel.close();
+      } catch (e) {
+        console.log("BroadcastChannel failed:", e);
+      }
+
+      // Method 3: localStorage event (fallback)
+      try {
+        localStorage.setItem("oauth_callback", JSON.stringify({ ...callbackData, timestamp: Date.now() }));
+      } catch (e) {
+        console.log("localStorage failed:", e);
+      }
+
+      if (!(code || token || error)) {
+        setTimeout(() => setStatus("manual"), 0);
+        return;
+      }
+
+      setStatus("success");
+      setTimeout(() => {
+        window.close();
+        setTimeout(() => setStatus("done"), 500);
+      }, 1500);
     }
-
-    // Method 3: localStorage event (fallback)
-    try {
-      localStorage.setItem("oauth_callback", JSON.stringify({ ...callbackData, timestamp: Date.now() }));
-      relayed = true;
-    } catch (e) {
-      console.log("localStorage failed:", e);
-    }
-
-    if (!(code || token || error)) {
-      setTimeout(() => setStatus("manual"), 0);
-      return;
-    }
-
-    setStatus("success");
-    setTimeout(() => {
-      window.close();
-      setTimeout(() => setStatus("done"), 500);
-    }, 1500);
+    relay();
+    return () => { cancelled = true; };
   }, [searchParams]);
 
   return (
     <div className="min-h-screen flex items-center justify-center bg-bg">
       <div className="text-center p-8 max-w-md">
+        {status === "delivered" && <p>Code sent to HiveRouter. Check the connection in the app.</p>}
+        {status === "denied" && <p>Authorization declined. Return to HiveRouter.</p>}
         {status === "processing" && (
           <>
             <div className="size-16 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">

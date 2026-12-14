@@ -377,6 +377,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       if (oauthMeta) {
         Object.entries(oauthMeta).forEach(([k, v]) => { if (v) authorizeUrl.searchParams.set(k, v); });
       }
+      if (window.self !== window.top && redirectUri === `http://localhost:${appPort}/callback`) {
+        authorizeUrl.searchParams.set("embedded", "1");
+      }
       const res = await fetch(authorizeUrl.toString());
       const data = await res.json();
       if (!res.ok) throw new Error(data.error);
@@ -523,6 +526,9 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
     flowRef.current = { proxyStarted: false, proxyProvider: null, stopSent: false };
   }, [isOpen, provider, stopOwnedProxy]);
 
+  // Reset only for a new attempt, including Retry, never on parent re-render.
+  useEffect(() => { callbackProcessedRef.current = false; }, [authData]);
+
   // Server-side proxy mode (codex/xai fixed-port + trae/windsurf dynamic-port):
   // poll status until the proxy auto-exchanges and saves the connection.
   useEffect(() => {
@@ -576,11 +582,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
 
   // Listen for OAuth callback via multiple methods
   useEffect(() => {
-    if (!authData) return;
-    callbackProcessedRef.current = false; // Reset when authData changes
+    if (!authData || !isOpen) return;
 
     // Handler for callback data - only process once
     const handleCallback = async (data) => {
+      if (!data || (authData.relaySecret && data.state !== authData.state)) return;
       if (callbackProcessedRef.current) return; // Already processed
 
       const { code, token, state, error: callbackError, errorDescription } = data;
@@ -597,6 +603,42 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         await exchangeTokens(token || code, state);
       }
     };
+
+    // Electron opens the provider in the system browser, which cannot
+    // communicate with this iframe through opener or browser storage.
+    if (authData.relaySecret) {
+      const controller = new AbortController();
+      const { signal } = controller;
+      const deadline = Date.now() + 300000;
+      let timer;
+      const poll = async () => {
+        if (signal.aborted || callbackProcessedRef.current) return;
+        if (Date.now() >= deadline) {
+          setError("Authentication timeout");
+          setStep("error");
+          return;
+        }
+        try {
+          const res = await fetch(`/api/oauth/${provider}/relay-result`, {
+            method: "POST", signal, headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ state: authData.state, secret: authData.relaySecret }),
+          });
+          if (res.ok) {
+            const result = await res.json();
+            if (!signal.aborted && !result.pending) return handleCallback(result);
+          } else if ([401, 403, 404].includes(res.status)) {
+            if (!signal.aborted) {
+              setError("Authorization session expired. Please reconnect.");
+              setStep("error");
+            }
+            return;
+          }
+        } catch { /* Retry temporary network failures until the session expires. */ }
+        if (!signal.aborted) timer = setTimeout(poll, 1200);
+      };
+      timer = setTimeout(poll, 500);
+      return () => { controller.abort(); clearTimeout(timer); };
+    }
 
     // Method 1: postMessage from popup
     const handleMessage = (event) => {
@@ -653,7 +695,7 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
       window.removeEventListener("storage", handleStorage);
       if (channel) channel.close();
     };
-  }, [authData, exchangeTokens]);
+  }, [authData, exchangeTokens, isOpen, provider]);
 
   // Handle manual URL input
   const handleManualSubmit = async () => {
@@ -736,6 +778,11 @@ export default function OAuthModal({ isOpen, provider, providerInfo, onSuccess, 
         );
       }
 
+      if (authData?.relaySecret) {
+        if (state !== authData.state) throw new Error("Callback does not match this session");
+        if (callbackProcessedRef.current) return;
+        callbackProcessedRef.current = true;
+      }
       await exchangeTokens(token || code, state);
     } catch (err) {
       setError(err.message);
