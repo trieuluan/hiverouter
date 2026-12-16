@@ -9,7 +9,8 @@ import {
   isValidApiKey,
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
-import { getSettings, getProviderConnections } from "@/lib/localDb";
+import { meterResponse, isMeterRequest } from "open-sse/utils/meterHeaders.js";
+import { getPricingForModel, getSettings, getProviderConnections } from "@/lib/localDb";
 import { codexCatalog, codexClientVersion } from "@/lib/codexCatalog";
 import { getModelInfo, getComboModels } from "../services/model.js";
 import { handleChatCore } from "open-sse/handlers/chatCore.js";
@@ -336,12 +337,15 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     // Use shared chatCore
     const chatSettings = await getSettings();
     const providerThinking = (chatSettings.providerThinking || {})[provider] || null;
+    // Each upstream attempt gets a fresh, server-owned id. Identical token
+    // totals at the same timestamp can be distinct concurrent requests.
+    const meterId = crypto.randomUUID();
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
       log,
-      clientRawRequest,
+      clientRawRequest: { ...clientRawRequest, meterId, exactUsage: isMeterRequest(request?.headers?.get("x-hiverouter-request")) },
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
@@ -383,7 +387,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      return meterResponse(result.response, request?.headers?.get("x-hiverouter-request"),
+        provider, model, getPricingForModel, meterId);
+    }
 
     // A catalog miss affects only this model and account, not the account's quota.
     if (provider === "codex" && result.status === 400 &&

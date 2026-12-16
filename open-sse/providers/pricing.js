@@ -506,24 +506,22 @@ export function calculateCostFromTokens(tokens, pricing) {
   cost += nonCachedInput * (rates.input / 1000000);
 
   if (cachedTokens > 0) {
-    cost += cachedTokens * ((rates.cached || rates.input) / 1000000);
+    cost += cachedTokens * ((rates.cached ?? rates.input) / 1000000);
   }
 
   const outputTokens = tokens.completion_tokens || tokens.output_tokens || 0;
-  cost += outputTokens * (rates.output / 1000000);
-
-  const reasoningTokens = tokens.reasoning_tokens || 0;
-  if (reasoningTokens > 0) {
-    cost += reasoningTokens * ((rates.reasoning || rates.output) / 1000000);
-  }
+  // Canonical output includes reasoning. Price each output token once.
+  const reasoningTokens = Math.min(outputTokens, tokens.reasoning_tokens || 0);
+  cost += (outputTokens - reasoningTokens) * (rates.output / 1000000);
+  cost += reasoningTokens * ((rates.reasoning ?? rates.output) / 1000000);
 
   if (cacheCreationTokens > 0) {
     // Anthropic bills 1-hour cache writes at 2x base input; cache_creation holds
     // the 5-minute rate. The 1h count is a subset of cache_creation_input_tokens.
     const oneHour = Math.min(cacheCreationTokens, tokens.cache_creation_1h_input_tokens || 0);
     const fiveMinute = cacheCreationTokens - oneHour;
-    cost += fiveMinute * ((rates.cache_creation || rates.input) / 1000000);
-    cost += oneHour * ((rates.cache_creation_1h || rates.input * 2) / 1000000);
+    cost += fiveMinute * ((rates.cache_creation ?? rates.input) / 1000000);
+    cost += oneHour * ((rates.cache_creation_1h ?? rates.input * 2) / 1000000);
   }
 
   return cost;

@@ -65,6 +65,7 @@ export function createSSEStream(options = {}) {
     connectionId = null,
     body = null,
     onStreamComplete = null,
+    exactUsage = false,
     apiKey = null,
     credentials = null
   } = options;
@@ -212,13 +213,13 @@ export function createSSEStream(options = {}) {
 
     let output = null;
     const isFinishChunk = parsed.choices?.[0]?.finish_reason;
-    if (isFinishChunk && !hasValidUsage(parsed.usage)) {
+    if (!exactUsage && isFinishChunk && !hasValidUsage(parsed.usage)) {
       const estimated = estimateUsage(body, totalContentLength, FORMATS.OPENAI);
       parsed.usage = filterUsageForFormat(estimated, FORMATS.OPENAI);
       output = `data: ${JSON.stringify(parsed)}\n`;
       usage = estimated;
     } else if (isFinishChunk && usage) {
-      const buffered = addBufferToUsage(usage);
+      const buffered = exactUsage ? usage : addBufferToUsage(usage);
       parsed.usage = filterUsageForFormat(buffered, FORMATS.OPENAI);
       output = `data: ${JSON.stringify(parsed)}\n`;
     } else if (forceSerialize || idFixed || fieldsInjected || toolCallIdFixed || toolNameRestored) {
@@ -246,12 +247,12 @@ export function createSSEStream(options = {}) {
         }
 
         const isFinishChunk = item.type === "message_delta" || item.choices?.[0]?.finish_reason;
-        if (state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
+        if (!exactUsage && state.finishReason && isFinishChunk && !hasValidUsage(item.usage) && totalContentLength > 0) {
           const estimated = estimateUsage(body, totalContentLength, sourceFormat);
           item.usage = filterUsageForFormat(estimated, sourceFormat);
           state.usage = estimated;
         } else if (state.finishReason && isFinishChunk && state.usage) {
-          const buffered = addBufferToUsage(state.usage);
+          const buffered = exactUsage ? state.usage : addBufferToUsage(state.usage);
           item.usage = filterUsageForFormat(buffered, sourceFormat);
         }
 
@@ -279,7 +280,7 @@ export function createSSEStream(options = {}) {
     const isPassthrough = mode === STREAM_MODE.PASSTHROUGH;
     let finalUsage = isPassthrough ? usage : state?.usage;
 
-    if (!hasValidUsage(finalUsage) && totalContentLength > 0) {
+    if (!exactUsage && !hasValidUsage(finalUsage) && totalContentLength > 0) {
       finalUsage = estimateUsage(body, totalContentLength, isPassthrough ? FORMATS.OPENAI : sourceFormat);
       if (isPassthrough) usage = finalUsage; else state.usage = finalUsage;
     }
@@ -739,7 +740,7 @@ export function createSSEStream(options = {}) {
   });
 }
 
-export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, namespaceToolMap = null) {
+export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, provider = null, reqLogger = null, toolNameMap = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, customToolNames = null, credentials = null, namespaceToolMap = null, exactUsage = false) {
   return createSSEStream({
     mode: STREAM_MODE.TRANSLATE,
     targetFormat,
@@ -753,12 +754,13 @@ export function createSSETransformStreamWithLogger(targetFormat, sourceFormat, p
     connectionId,
     body,
     onStreamComplete,
+    exactUsage,
     apiKey,
     credentials
   });
 }
 
-export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null) {
+export function createPassthroughStreamWithLogger(provider = null, reqLogger = null, model = null, connectionId = null, body = null, onStreamComplete = null, apiKey = null, toolNameMap = null, exactUsage = false) {
   return createSSEStream({
     mode: STREAM_MODE.PASSTHROUGH,
     provider,
@@ -768,6 +770,7 @@ export function createPassthroughStreamWithLogger(provider = null, reqLogger = n
     connectionId,
     body,
     onStreamComplete,
+    exactUsage,
     apiKey
   });
 }

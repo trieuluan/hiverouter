@@ -161,7 +161,7 @@ export function translateNonStreamingResponse(responseBody, targetFormat, source
     if (usage) {
       result.usage = {
         prompt_tokens: (usage.promptTokenCount || 0) + (usage.thoughtsTokenCount || 0),
-        completion_tokens: usage.candidatesTokenCount || 0,
+        completion_tokens: (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0),
         total_tokens: usage.totalTokenCount || 0
       };
       if (usage.thoughtsTokenCount > 0) {
@@ -292,8 +292,12 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   }
 
   const usage = extractUsageFromResponse(responseBody);
+  // Gemini reports thoughts separately. The ledger treats them as a subset of output.
+  const metered = usage && (responseBody.usageMetadata || responseBody.response?.usageMetadata)
+    ? { ...usage, completion_tokens: usage.completion_tokens + (usage.reasoning_tokens || 0) }
+    : usage;
   appendLog({ tokens: usage, status: "200 OK" });
-  saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
+  saveUsageStats({ provider, model, requestId: clientRawRequest?.meterId, tokens: metered, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, silent: true });
   if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency: { total: Date.now() - requestStartTime } }));
 
   const translatedResponse = needsTranslation(targetFormat, sourceFormat)
@@ -329,7 +333,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   }
 
   if (translatedResponse?.usage) {
-    translatedResponse.usage = filterUsageForFormat(addBufferToUsage(translatedResponse.usage), sourceFormat);
+    translatedResponse.usage = filterUsageForFormat(clientRawRequest?.exactUsage ? translatedResponse.usage : addBufferToUsage(translatedResponse.usage), sourceFormat);
   }
 
   // Strip reasoning_content only when content is non-empty.

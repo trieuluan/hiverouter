@@ -110,3 +110,17 @@ describe("non-streaming SSE errors", () => {
     expect((await result.response.json()).error.message).toBe("Invalid SSE response for non-streaming request");
   });
 });
+
+it.each([[true, 42], [false, 2042]])("returns exact usage on opt-in (%s) and saves unpadded usage once", async (exactUsage, expected) => {
+  const ctx = context(JSON.stringify({
+    choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+    usage: { prompt_tokens: 42, completion_tokens: 5, total_tokens: 47 }
+  }), FORMATS.OPENAI, "application/json");
+  ctx.clientRawRequest.exactUsage = exactUsage;
+  ctx.clientRawRequest.meterId = "test-id";
+  const result = await handleNonStreamingResponse(ctx);
+  expect((await result.response.json()).usage.prompt_tokens).toBe(expected);
+  expect(saveRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    requestId: "test-id", tokens: expect.objectContaining({ prompt_tokens: 42 })
+  }));
+});

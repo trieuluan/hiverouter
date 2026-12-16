@@ -112,6 +112,7 @@ export const TABLES = {
   },
   usageHistory: {
     columns: {
+      requestId: "TEXT",
       id: "INTEGER PRIMARY KEY AUTOINCREMENT",
       timestamp: "TEXT NOT NULL",
       provider: "TEXT",
@@ -127,6 +128,7 @@ export const TABLES = {
       meta: "TEXT",
     },
     indexes: [
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_uh_request ON usageHistory(requestId) WHERE requestId IS NOT NULL",
       "CREATE INDEX IF NOT EXISTS idx_uh_ts ON usageHistory(timestamp DESC)",
       "CREATE INDEX IF NOT EXISTS idx_uh_provider ON usageHistory(provider)",
       "CREATE INDEX IF NOT EXISTS idx_uh_model ON usageHistory(model)",

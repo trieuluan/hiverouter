@@ -82,3 +82,13 @@ describe("cached-token end-to-end (persist + aggregate + cost)", () => {
     expect(hist[0].tokens.cached_tokens).toBe(600);
   });
 });
+
+it("deduplicates by request id across timestamps, preserving separate identical requests and null prices", async () => {
+  const row = { provider: "meter-test", model: "no-price-test", tokens: { prompt_tokens: 10, completion_tokens: 2 } };
+  for (const [requestId, second] of [["one", 1], ["two", 1], ["one", 2]]) {
+    await db.saveRequestUsage({ ...row, requestId, timestamp: new Date(second * 1000).toISOString() });
+  }
+  const hist = await db.getUsageHistory({ provider: row.provider });
+  expect(hist.map(r => r.requestId)).toEqual(["one", "two"]);
+  expect(hist.map(r => r.cost)).toEqual([null, null]);
+});
