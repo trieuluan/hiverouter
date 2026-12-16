@@ -1,3 +1,10 @@
+# v0.5.132 (2026-12-17)
+
+## Fixes
+- **Usage tracking** — Correlate requests with HiveDeck and count each request ID once in usage history and daily totals.
+- **Token counts** — Return unpadded usage for metered requests in streaming and JSON responses. Keep context padding for other clients.
+- **Pricing** — Respect zero cache rates, count reasoning once and preserve unknown prices in request history.
+
 # v0.5.131 (2026-12-14)
 
 ## Fixes
