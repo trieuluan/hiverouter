@@ -1,8 +1,35 @@
 "use client";
-import { useState, useEffect } from "react";
+import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
 import { policies, allowsComboFallback } from "@/sse/services/autoPolicy";
+
+// Both translations/variants participate in layout. Only the active one is visible.
+function StableText({ active, children }) {
+  return (
+    <span className="grid">
+      {children.map((text, index) => (
+        <span
+          key={index}
+          className={"col-start-1 row-start-1 " + (index === active ? "" : "invisible")}
+          aria-hidden={index !== active}
+        >
+          {text}
+        </span>
+      ))}
+    </span>
+  );
+}
+
+function Spinner() {
+  return (
+    <span
+      aria-hidden="true"
+      className="block size-3 rounded-full border-2 border-current border-t-transparent animate-spin"
+    />
+  );
+}
+
 export default function AutoRouting() {
   const [deck, setDeck] = useState(null);
   const [locale, setLocale] = useState("en");
@@ -33,26 +60,35 @@ export default function AutoRouting() {
   }, []);
   const vi = (deck?.language || locale).startsWith("vi");
   const t = (en, vn) => (vi ? vn : en);
-  const [policy, setPolicy] = useState("balanced");
+  const [request, setRequest] = useState({ policy: "balanced" });
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [revision, bump] = useState(0);
-  function refresh() {
+  const [saving, setSaving] = useState(null);
+  const busy = saving !== null;
+  const policy = loading || !data ? request.policy : data.policy;
+  const viewport = useRef(null);
+  const scrollTop = useRef(0);
+
+  function refresh(next = policy) {
     setError("");
     setLoading(true);
-    bump((n) => n + 1);
+    setRequest({ policy: next });
   }
+
   useEffect(() => {
     const ctl = new AbortController();
-
-    fetch("/api/routing?model=auto/" + policy, { signal: ctl.signal })
+    fetch("/api/routing?model=auto/" + request.policy, { signal: ctl.signal })
       .then((r) => {
         if (!r.ok) throw Error();
         return r.json();
       })
       .then((json) => {
-        if (!ctl.signal.aborted) setData(json);
+        if (ctl.signal.aborted) return;
+        if (!Array.isArray(json.rows)) throw Error();
+        // Keep the last visible offset even across a policy with no candidates.
+        const list = viewport.current;
+        if (list && list.scrollHeight > list.clientHeight) scrollTop.current = list.scrollTop;
+        setData({ ...json, policy: request.policy });
       })
       .catch(() => {
         if (!ctl.signal.aborted) setError("catalog");
@@ -61,23 +97,37 @@ export default function AutoRouting() {
         if (!ctl.signal.aborted) setLoading(false);
       });
     return () => ctl.abort();
-  }, [policy, revision]);
-  async function save(patch) {
-    setBusy(true);
+  }, [request]);
+
+  useLayoutEffect(() => {
+    if (viewport.current) viewport.current.scrollTop = scrollTop.current;
+  }, [data?.rows]);
+
+  async function save(key, value) {
+    if (busy || loading || data[key] === value) return;
+    const previous = data[key];
+    setSaving(key);
+    setError("");
+    setData((current) => ({ ...current, [key]: value }));
     try {
       const r = await fetch("/api/settings", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(patch),
+        body: JSON.stringify({ [key]: value }),
       });
       if (!r.ok) throw Error();
-      setData((current) => ({ ...current, ...patch }));
-      if (deck) window.parent.postMessage({ type: "hiverouter:changed" }, deck.origin);
-      refresh();
+      if (deck && (key === "autoRouting" || key === "autoMaxPrice")) {
+        window.parent.postMessage({ type: "hiverouter:changed" }, deck.origin);
+      }
+      if (key === "autoMaxPrice") {
+        setLimit(null);
+        refresh();
+      }
     } catch {
+      setData((current) => ({ ...current, [key]: previous }));
       setError("save");
     } finally {
-      setBusy(false);
+      setSaving(null);
     }
   }
   const enabled = data?.autoRouting;
@@ -87,7 +137,7 @@ export default function AutoRouting() {
   const labels = vi
     ? ["Cân bằng", "Nhanh", "Tiết kiệm", "Tốt nhất", "Miễn phí", "Cục bộ"]
     : ["Balanced", "Fast", "Economy", "Best", "Free", "Local"];
-  const route = "auto/" + policy;
+  const route = "auto/" + (data?.policy ?? policy);
   const card = "rounded-xl border border-border bg-surface";
   const muted = "text-text-muted text-xs";
   const button = "rounded-lg border border-border px-3 py-1.5 hover:bg-primary/10 disabled:opacity-50";
@@ -97,18 +147,25 @@ export default function AutoRouting() {
       key={key}
       role="switch"
       aria-checked={!!data[key]}
+      aria-busy={saving === key}
       disabled={busy || loading}
-      className="inline-flex items-center justify-between gap-3 text-sm disabled:opacity-60"
-      onClick={() => save({ [key]: !data[key] })}
+      className="inline-flex items-center justify-between gap-3 text-sm disabled:cursor-wait"
+      onClick={() => save(key, !data[key])}
     >
       {label}
       <span
         className={
-          "flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 " +
+          "flex h-5 w-9 shrink-0 items-center rounded-full p-0.5 text-white " +
           (data[key] ? "bg-primary justify-end" : "bg-text-muted/40")
         }
       >
-        <span className="size-4 rounded-full bg-white shadow" />
+        {saving === key ? (
+          <span className="grid size-4 place-items-center">
+            <Spinner />
+          </span>
+        ) : (
+          <span className="size-4 rounded-full bg-white shadow" />
+        )}
       </span>
     </button>
   );
@@ -133,7 +190,7 @@ export default function AutoRouting() {
           {data && (
             <span
               className={
-                "rounded-full px-2 py-1 text-xs " +
+                "rounded-full min-w-[5rem] text-center px-2 py-1 text-xs " +
                 (enabled ? "bg-primary/15 text-primary" : "bg-text-muted/10 text-text-muted")
               }
             >
@@ -142,7 +199,15 @@ export default function AutoRouting() {
           )}
         </div>
         <div className="flex items-center gap-4">
-          <button className={button} onClick={refresh} disabled={loading || busy}>
+          <button
+            className={button + " inline-flex items-center gap-1.5"}
+            aria-busy={loading}
+            onClick={() => refresh()}
+            disabled={loading || busy}
+          >
+            <span className={loading ? "" : "invisible"}>
+              <Spinner />
+            </span>
             {t("Refresh", "Làm mới")}
           </button>
           {data && toggle("autoRouting", t("Auto routing", "Định tuyến tự động"))}
@@ -155,34 +220,52 @@ export default function AutoRouting() {
         )}
       </p>
       {error && (
-        <p role="alert" className="text-red-500">
+        <div
+          role="alert"
+          className="fixed bottom-4 inset-x-4 mx-auto z-50 w-fit max-w-full rounded-lg border border-red-400 bg-surface p-3 text-red-500 shadow-lg"
+        >
           {error === "save"
             ? t("Could not save settings.", "Không lưu được cài đặt.")
             : t("Could not load models. Refresh to retry.", "Không tải được model. Hãy làm mới.")}
-        </p>
+          <button className="ml-3" aria-label={t("Dismiss", "Đóng")} onClick={() => setError("")}>
+            ×
+          </button>
+        </div>
       )}
-      {loading && <p role="status">{t("Loading models…", "Đang tải model…")}</p>}
+      {!data && loading && (
+        <div role="status" className="space-y-3 motion-safe:animate-pulse">
+          <span className="sr-only">{t("Loading models…", "Đang tải model…")}</span>
+          {["h-14", "h-10 w-2/3", "h-32", "h-12", "h-72"].map((size) => (
+            <div key={size} className={card + " " + size} />
+          ))}
+        </div>
+      )}
       {data && (
         <>
           <div className={card + " flex flex-wrap items-center gap-3 px-4 py-3"}>
-            <strong className={enabled ? "text-primary" : muted}>
-              {enabled ? t("Ready", "Sẵn sàng") : t("Preview only", "Chỉ xem trước")}
+            <strong className={"text-xs " + (enabled ? "text-primary" : "text-text-muted")}>
+              <StableText active={enabled ? 0 : 1}>
+                {[t("Ready", "Sẵn sàng"), t("Preview only", "Chỉ xem trước")]}
+              </StableText>
             </strong>
             <span className="flex-1 min-w-40 text-xs">
               {deck && (
                 <b>
-                  {deck.count}/4 {t("roles assigned to Auto. ", "vai trò gán Auto. ")}
+                  {deck.count}/4 {t("roles assigned to Auto.", "vai trò gán Auto.")}
                 </b>
               )}
-              {deck?.count && !enabled
-                ? t(
+              <StableText active={deck?.count && !enabled ? 1 : 0}>
+                {[
+                  t(
+                    "Previewing a policy sends no probes and changes no assignments.",
+                    "Xem trước không gửi yêu cầu thử hay đổi tuyến của agent.",
+                  ),
+                  t(
                     "Reassign these roles before running agents.",
                     "Hãy đổi lại combo cho các vai trò này trước khi chạy agent.",
-                  )
-                : t(
-                    "Selecting a policy previews a text request. It sends no probes and changes no assignments.",
-                    "Chọn chính sách để xem trước yêu cầu văn bản. Không gửi yêu cầu thử hay đổi tuyến của agent.",
-                  )}
+                  ),
+                ]}
+              </StableText>
             </span>
             {deck && (
               <button
@@ -202,6 +285,7 @@ export default function AutoRouting() {
               <button
                 key={p}
                 aria-pressed={p === policy}
+                disabled={busy}
                 className={
                   "px-3 py-2 rounded-md text-xs font-medium " +
                   (p === policy
@@ -209,63 +293,63 @@ export default function AutoRouting() {
                     : "text-text-muted hover:bg-primary/10")
                 }
                 onClick={() => {
-                  if (p !== policy) {
-                    setPolicy(p);
-                    refresh();
-                  }
+                  if (p !== policy) refresh(p);
                 }}
               >
                 {labels[i]}
               </button>
             ))}
           </div>
-          {!loading && error !== "catalog" && (
-            <div className={card + " p-4 space-y-2"}>
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className={muted}>{t("Predicted model", "Model dự kiến")}</span>
-                <button
-                  className={button + " text-xs"}
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(route);
-                      setCopied(route);
-                    } catch {
-                      setCopied("error");
-                    }
-                  }}
-                >
-                  <code>{route}</code> ·{" "}
-                  {copied === route
-                    ? t("Copied", "Đã chép")
-                    : copied === "error"
-                      ? t("Copy failed", "Không chép được")
-                      : t("Copy", "Sao chép")}
-                </button>
-              </div>
-              <div className="flex justify-between gap-3 flex-wrap">
-                <strong className="font-mono break-all">
-                  {selected?.id || t("No eligible model", "Không có model phù hợp")}
-                </strong>
+          <div aria-busy={loading} className={card + " p-4 space-y-2"}>
+            <div className="flex items-center justify-between gap-2">
+              <span className={muted}>{t("Predicted model", "Model dự kiến")}</span>
+              <button
+                className={button + " text-xs"}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(route);
+                    setCopied(route);
+                  } catch {
+                    setCopied("error");
+                  }
+                }}
+              >
+                <code>{route}</code> ·{" "}
+                {copied === route
+                  ? t("Copied", "Đã chép")
+                  : copied === "error"
+                    ? t("Copy failed", "Không chép được")
+                    : t("Copy", "Sao chép")}
+              </button>
+            </div>
+            <div className="grid gap-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
+              <strong title={selected?.id} className="font-mono truncate">
+                {selected?.id || t("No eligible model", "Không có model phù hợp")}
+              </strong>
+              <span className={muted + " truncate min-h-4"}>
                 {selected && (
-                  <span className={muted}>
+                  <>
                     {latency(selected)} · {t("Quality", "Chất lượng")} {quality(selected)} ·{" "}
                     {price(selected.price)} · {selected.samples} {t("samples", "mẫu")}
-                  </span>
+                  </>
                 )}
-              </div>
-              <p className={muted}>
-                {!allowsComboFallback(policy, data.autoMaxPrice)
-                  ? t(
-                      "Combo fallback is blocked by this policy or price cap.",
-                      "Chính sách này hoặc trần giá đang chặn chuyển sang combo dự phòng.",
-                    )
-                  : t(
-                      "Session, tools and key permissions can change this result. An assigned backup combo can run if no model qualifies.",
-                      "Phiên, công cụ và quyền API key có thể thay đổi kết quả. Nếu không có model phù hợp, Router có thể dùng combo dự phòng đã gán.",
-                    )}
-              </p>
+              </span>
             </div>
-          )}
+            <p className={muted}>
+              <StableText active={allowsComboFallback(data.policy, data.autoMaxPrice) ? 0 : 1}>
+                {[
+                  t(
+                    "If no model qualifies, an assigned backup combo can run.",
+                    "Nếu không có model phù hợp, Router có thể dùng combo dự phòng đã gán.",
+                  ),
+                  t(
+                    "The policy or price cap blocks combo fallback.",
+                    "Chính sách này hoặc trần giá đang chặn chuyển sang combo dự phòng.",
+                  ),
+                ]}
+              </StableText>
+            </p>
+          </div>
           <details className={card + " p-3"}>
             <summary className="cursor-pointer">
               {t("Settings", "Cài đặt")}{" "}
@@ -284,7 +368,7 @@ export default function AutoRouting() {
                 onSubmit={(e) => {
                   e.preventDefault();
                   const val = e.currentTarget.elements.limit.value;
-                  save({ autoMaxPrice: val === "" ? null : Number(val) });
+                  save("autoMaxPrice", val === "" ? null : Number(val));
                 }}
               >
                 <label>
@@ -295,6 +379,7 @@ export default function AutoRouting() {
                   <input
                     className={button + " w-28"}
                     name="limit"
+                    disabled={saving === "autoMaxPrice"}
                     type="number"
                     min="0"
                     step="any"
@@ -303,92 +388,106 @@ export default function AutoRouting() {
                     placeholder={t("None", "Không giới hạn")}
                   />
                 </label>
-                <button disabled={busy || loading} className={button}>
-                  {t("Save", "Lưu")}
+                <button
+                  disabled={busy || loading}
+                  aria-busy={saving === "autoMaxPrice"}
+                  className={button + " relative"}
+                >
+                  <span className={saving === "autoMaxPrice" ? "invisible" : ""}>{t("Save", "Lưu")}</span>
+                  {saving === "autoMaxPrice" && (
+                    <span className="absolute inset-0 grid place-items-center">
+                      <Spinner />
+                    </span>
+                  )}
                 </button>
               </form>
             </div>
           </details>
-          {!loading && error !== "catalog" && (
-            <section className={card + " overflow-hidden"}>
-              <div className="flex flex-wrap items-center justify-between gap-3 p-3">
-                <h2 className="font-medium">
-                  {t("Model ranking", "Xếp hạng model")}{" "}
-                  <span className={muted}>
-                    {data.rows.filter((m) => !m.reason).length}/{data.rows.length}{" "}
-                    {t("eligible", "đủ điều kiện")}
-                  </span>
-                </h2>
-                <input
-                  type="search"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
-                  className={button + " w-full sm:w-60"}
-                  aria-label={t("Search models", "Tìm model")}
-                  placeholder={t("Search model or provider", "Tìm model hoặc provider")}
-                />
-              </div>
-              <div className="overflow-auto max-h-[55vh]">
-                <table className="w-full text-left text-xs tabular-nums">
-                  <thead className="sticky top-0 bg-surface text-text-muted">
-                    <tr>
-                      {[
-                        "#",
-                        "Model",
-                        t("Response", "Phản hồi"),
-                        t("Quality", "Chất lượng"),
-                        t("Samples", "Mẫu"),
-                        "$ / 1M in + 1M out",
-                        t("Status", "Trạng thái"),
-                      ].map((h, i) => (
-                        <th
-                          key={h}
-                          className={"p-3 font-medium " + (i >= 2 && i <= 5 ? "hidden md:table-cell" : "")}
-                        >
-                          {h}
-                        </th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map((m, i) => (
-                      <tr
-                        key={m.id}
-                        className={"border-t border-border " + (selected === m ? "bg-primary/10" : "")}
+          <section aria-busy={loading} className={card + " overflow-hidden"}>
+            <div className="flex flex-wrap items-center justify-between gap-3 p-3">
+              <h2 className="font-medium">
+                {t("Model ranking", "Xếp hạng model")}{" "}
+                <span className={muted}>
+                  {data.rows.filter((m) => !m.reason).length}/{data.rows.length}{" "}
+                  {t("eligible", "đủ điều kiện")}
+                </span>
+              </h2>
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => {
+                  scrollTop.current = 0;
+                  viewport.current.scrollTop = 0;
+                  setSearch(e.target.value);
+                }}
+                className={button + " w-full sm:w-60"}
+                aria-label={t("Search models", "Tìm model")}
+                placeholder={t("Search model or provider", "Tìm model hoặc provider")}
+              />
+            </div>
+            <div
+              ref={viewport}
+              className="overflow-auto h-[55vh] [overflow-anchor:none] [scrollbar-gutter:stable]"
+            >
+              <table className="w-full text-left text-xs tabular-nums">
+                <thead className="sticky top-0 bg-surface text-text-muted">
+                  <tr>
+                    {[
+                      "#",
+                      "Model",
+                      t("Response", "Phản hồi"),
+                      t("Quality", "Chất lượng"),
+                      t("Samples", "Mẫu"),
+                      "$ / 1M in + 1M out",
+                      t("Status", "Trạng thái"),
+                    ].map((h, i) => (
+                      <th
+                        key={h}
+                        className={"p-3 font-medium " + (i >= 2 && i <= 5 ? "hidden md:table-cell" : "")}
                       >
-                        <td className="pl-3">{query ? "·" : i + 1}</td>
-                        <td className="p-3 break-all font-mono">
-                          {m.id}
-                          <div className={"md:hidden " + muted}>
-                            {latency(m)} · {quality(m)} · {price(m.price)}
-                          </div>
-                        </td>
-                        {[latency(m), quality(m), m.samples, price(m.price)].map((x, j) => (
-                          <td key={j} className="hidden md:table-cell p-3">
-                            {x}
-                          </td>
-                        ))}
-                        <td
-                          className={
-                            "p-3 " +
-                            (selected === m
-                              ? "text-primary"
-                              : m.reason
-                                ? "text-text-muted"
-                                : "text-emerald-500")
-                          }
-                        >
-                          {reason(m.reason) ||
-                            (selected === m ? t("Suggested", "Đề xuất") : t("Eligible", "Đủ điều kiện"))}
-                        </td>
-                      </tr>
+                        {h}
+                      </th>
                     ))}
-                  </tbody>
-                </table>
-                {!rows.length && <p className="p-4">{t("No matching models", "Không tìm thấy model")}</p>}
-              </div>
-            </section>
-          )}
+                  </tr>
+                </thead>
+                <tbody>
+                  {rows.map((m, i) => (
+                    <tr
+                      key={m.id}
+                      className={"border-t border-border " + (selected === m ? "bg-primary/10" : "")}
+                    >
+                      <td className="pl-3">{query ? "·" : i + 1}</td>
+                      <td className="p-3 break-all font-mono">
+                        {m.id}
+                        <div className={"md:hidden " + muted}>
+                          {latency(m)} · {quality(m)} · {price(m.price)}
+                        </div>
+                      </td>
+                      {[latency(m), quality(m), m.samples, price(m.price)].map((x, j) => (
+                        <td key={j} className="hidden md:table-cell p-3">
+                          {x}
+                        </td>
+                      ))}
+                      <td
+                        className={
+                          "p-3 " +
+                          (selected === m
+                            ? "text-primary"
+                            : m.reason
+                              ? "text-text-muted"
+                              : "text-emerald-500")
+                        }
+                      >
+                        {reason(m.reason) ||
+                          (selected === m ? t("Suggested", "Đề xuất") : t("Eligible", "Đủ điều kiện"))}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+              {!rows.length && <p className="p-4">{t("No matching models", "Không tìm thấy model")}</p>}
+            </div>
+          </section>
         </>
       )}
     </div>
