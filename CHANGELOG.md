@@ -1,3 +1,9 @@
+# v0.6.8 (2026-12-27)
+
+- Keep Auto Routing rankings, search, expanded settings and scroll position in place during background refreshes in HiveRouter and HiveDeck.
+- Show switch changes immediately and restore the previous value if saving fails. Ignore stale responses when switching policies quickly.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.8` and restart HiveRouter.
+
 # v0.6.7 (2026-12-27)
 
 - Preview Auto policies and search ranked models on desktop and mobile. The embedded dashboard shows how many HiveDeck roles use Auto and links to role assignments.
