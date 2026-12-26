@@ -1,6 +1,6 @@
 {
   "name": "@trieuluan/hiverouter",
-  "version": "0.6.6",
+  "version": "0.6.7",
   "description": "HiveRouter CLI - Start and manage HiveRouter server",
   "bin": {
     "hiverouter": "./cli.js"

@@ -1,3 +1,9 @@
+# v0.6.7 (2026-12-27)
+
+- Preview Auto policies and search ranked models on desktop and mobile. The embedded dashboard shows how many HiveDeck roles use Auto and links to role assignments.
+- Keep existing combos and direct models. Request an optional backup with `auto/balanced~coder` when no Auto candidate qualifies before dispatch. The router checks combo permissions and preserves Local, Free, price and tool-continuation restrictions.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.7` and restart HiveRouter.
+
 # v0.6.6 (2026-12-27)
 
 - Merge [9Router v0.6.5](https://github.com/decolua/9router/blob/v0.6.5/CHANGELOG.md) with scheduled catalog updates, new model capabilities, Persistent reasoning, nested combo routing and OAuth improvements.
