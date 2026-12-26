@@ -60,3 +60,16 @@ export function rankModels(
     })
     .sort((a, b) => Number(!!a.reason) - Number(!!b.reason) || b.score - a.score || a.id.localeCompare(b.id));
 }
+
+// A request-scoped backup keeps two roles on the same policy independent.
+export function autoRoute(id) {
+  const match = typeof id === "string" && /^(auto\/[a-z]+)~([A-Za-z0-9_-]{1,64})$/.exec(id);
+  return match && autoPolicy(match[1])
+    ? { target: match[1], fallback: match[2] }
+    : { target: id, fallback: null };
+}
+
+// A combo may use a paid external model, capacity adapter or fusion judge.
+export function allowsComboFallback(policy, maxPrice) {
+  return maxPrice == null && ["balanced", "best", "fast", "economy"].includes(policy);
+}

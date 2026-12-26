@@ -1,4 +1,4 @@
-import { autoPolicy } from "../services/autoPolicy.js";
+import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import "open-sse/index.js";
 
@@ -126,17 +126,18 @@ export async function handleChat(request, clientRawRequest = null) {
 
   // Both targets must be authorized before bypass, combo expansion or credential lookup.
   const keyAccess = await getKeyAccessContext(request);
-  const keyAccessDenied = await enforceKeyAccess(keyAccess, originalModel);
+  const keyAccessDenied = await enforceKeyAccess(keyAccess, autoRoute(originalModel).target);
   if (keyAccessDenied) return keyAccessDenied;
 
-  const { model: modelStr, contextMarker } = compactModel
+  const { model: requestedRoute, contextMarker } = compactModel
     ? stripModelContextMarker(compactModel)
     : { model: originalModel, contextMarker: originalMarker };
-  if (modelStr !== originalModel) {
+  const { target: modelStr, fallback } = autoRoute(requestedRoute);
+  if (compactModel && modelStr !== originalModel) {
     const compactDenied = await enforceKeyAccess(keyAccess, modelStr);
     if (compactDenied) return compactDenied;
-    body.model = modelStr;
   }
+  if (modelStr !== originalModel) body.model = modelStr;
 
   // Bypass naming/warmup requests before combo rotation to avoid wasting rotation slots
   const userAgent = request?.headers?.get("user-agent") || "";
@@ -153,10 +154,25 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      return dispatchAuto({ request, body, access:keyAccess, policy, required:detectRequiredCapabilities(body), sessionId, settings, contextMarker,
-        send: m => handleSingleModelChat({...body,model:m.id},m.id,context,null,m) });
+      const onEmpty = async () => {
+        const members = await getComboModels(fallback);
+        if (!members?.length || (await enforceKeyAccess(keyAccess, fallback)) || request.signal?.aborted) {
+          return null;
+        }
+        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, context);
+        const headers = new Headers(response.headers);
+        headers.set("x-hiverouter-fallback", fallback);
+        return new Response(response.body, { status: response.status, headers });
+      };
+      return dispatchAuto({
+        request, body, access: keyAccess, policy, required: detectRequiredCapabilities(body),
+        sessionId, settings, contextMarker,
+        onEmpty: fallback ? onEmpty : null,
+        send: m => handleSingleModelChat({ ...body, model: m.id }, m.id, context, null, m),
+      });
     }
   }
+  if (fallback) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Auto policy is shadowed by an alias");
   if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
 
   // Single model request — may still switch to a capacity-adapter model if the

@@ -47,3 +47,19 @@ request made with the same key within seven days. Use the response header
 x-hiverouter-request-id, one stable event UUID and increasing integer revisions.
 A verdict of unknown withdraws the quality signal. The endpoint rejects extra
 fields. No prompts, code, logs or task descriptions are needed.
+
+## Optional backup combo
+
+Use `auto/balanced~coder` to request Auto first and the existing `coder` combo
+only if no model qualifies before the first attempt. The part after `~` is a
+combo name of 1–64 ASCII letters, digits, underscores or hyphens. The router
+resolves the current combo members and applies its configured strategy.
+The response header `x-hiverouter-fallback` names the combo when used.
+Both the policy and combo must be authorized. A missing or unauthorized
+backup leaves the original empty-pool error intact.
+
+Check `combo_fallback` on each Auto entry from `/v1/models`. A price cap,
+Local and Free prevent using an unconstrained combo. The router also skips
+fallback for 1M-marked requests, tool results, response continuations and
+aborted requests. Disabling Auto disables these routes. Plain combos are
+unchanged. HiveDeck remembers the previous combo for each role independently.

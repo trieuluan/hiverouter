@@ -7,7 +7,7 @@ import { getAdapter } from "@/lib/db/driver.js";
 import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
 import { getModelInfo } from "./model.js";
 import { enforceKeyAccessResolved, extractClientApiKey } from "./keyAccess.js";
-import { rankModels, autoPolicy } from "./autoPolicy.js";
+import { rankModels, autoPolicy, allowsComboFallback } from "./autoPolicy.js";
 import { isFreeModel } from "open-sse/providers/pricing.js";
 
 export async function store() {
@@ -80,6 +80,7 @@ export async function dispatchAuto({
   required,
   sessionId,
   send,
+  onEmpty,
   settings,
   contextMarker,
 }) {
@@ -112,10 +113,24 @@ export async function dispatchAuto({
       { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
       { status: 503 },
     );
-  if (!ranked.length || ranked[0].reason) return fail();
   const toolChain = JSON.stringify(body.messages || body.input || []).match(
     /"tool_call_id"|"tool_result"|"function_call_output"/,
   );
+  if (!ranked.length || ranked[0].reason) {
+    // An ordinary combo can call external, paid models or a fusion judge.
+    // Never relax hard constraints, replay tool results, or retry a sent request.
+    if (
+      onEmpty &&
+      !toolChain &&
+      !body.previous_response_id &&
+      !request.signal?.aborted &&
+      !contextMarker &&
+      allowsComboFallback(policy, settings.autoMaxPrice)
+    ) {
+      return (await onEmpty()) ?? fail();
+    }
+    return fail();
+  }
   if (toolChain && pin && ranked[0].id !== pin.id) return fail();
   const attempts = ranked.filter((m) => !m.reason).slice(0, toolChain ? 1 : 3);
   for (const [index, m] of attempts.entries()) {

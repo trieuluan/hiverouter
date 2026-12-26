@@ -16,7 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/localDb", () => ({
   getPricingForModel: async () => null,
-  getSettings: async () => ({ autoRouting: fx.auto === true, requireApiKey: false, comboStrategy: "fallback" }),
+  getSettings: async () => ({ autoRouting: fx.auto === true, autoMaxPrice: fx.cap, requireApiKey: false, comboStrategy: "fallback" }),
   getModelAliases: async () => ({}),
   getComboByName: async (name) => fx.combos.find((c) => c.name === name) || null,
   getProviderNodes: async () => [],
@@ -78,6 +78,7 @@ const post = (path, body, k, extra = {}) => new Request(`http://localhost${path}
 beforeEach(() => {
   vi.clearAllMocks();
   fx.auto=false;
+  fx.cap=null;
   fx.keys = {
     "sk-open": { id: "o", name: "open", isActive: true, access: { restricted: false, allow: [] } },
     "sk-combo": { id: "c", name: "combo", isActive: true, access: { restricted: true, allow: ["Main"] } },
@@ -126,6 +127,42 @@ describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handle
     expect(await result.text()).toContain("from-model-b");
     expect(result.headers.get("x-hiverouter-request-id")).toBeTruthy();
     expect(mocks.handleChatCore).toHaveBeenCalledTimes(1);
+  });
+  it("uses the authorized old combo only for an empty Auto pool", async () => {
+    fx.auto = true;
+    fx.keys["sk-combo"].access.allow.push("auto/fast");
+    const fallback = await chat("auto/fast~Main", "sk-combo");
+    expect(fallback.status).toBe(200);
+    expect(fallback.headers.get("x-hiverouter-fallback")).toBe("Main");
+    expect(await fallback.text()).toContain("from-model-b");
+    fx.keys["sk-b"].access.allow.push("auto/fast");
+    const direct = await chat("auto/fast~Main", "sk-b");
+    expect(direct.status).toBe(200);
+    expect(direct.headers.has("x-hiverouter-fallback")).toBe(false);
+  });
+  it("does not replay a failed provider call on the backup combo", async () => {
+    fx.auto = true;
+    fx.keys["sk-combo"].access.allow.push("auto/fast", "openai/model-a");
+    const response = await chat("auto/fast~Main", "sk-combo");
+    expect(response.status).toBe(500);
+    expect(response.headers.has("x-hiverouter-fallback")).toBe(false);
+    expect(mocks.handleChatCore).toHaveBeenCalledTimes(1);
+  });
+  it("preserves authorization, local/free, caps and tool continuity", async () => {
+    fx.auto = true;
+    expect((await chat("auto/fast~Main", "sk-combo")).status).toBe(403);
+    fx.keys["sk-empty"].access.allow.push("auto/fast");
+    expect((await chat("auto/fast~Main", "sk-empty")).status).toBe(503);
+    fx.keys["sk-combo"].access.allow.push("auto/fast","auto/local","auto/free");
+    for (const id of ["auto/fast~Deleted", "auto/local~Main", "auto/free~Main"]) {
+      expect((await chat(id, "sk-combo")).status).toBe(503);
+    }
+    const tool = await handleChat(post("/v1/chat/completions", {model:"auto/fast~Main",
+      messages:[{role:"tool", tool_call_id:"id", content:"result"}]}, "sk-combo"));
+    expect(tool.status).toBe(503);
+    fx.cap = 0;
+    expect((await chat("auto/fast~Main", "sk-combo")).status).toBe(503);
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
   });
   it("unrestricted key reaches the provider for the combo and models", async () => {
     for (const m of ["Main", "openai/model-b"]) {

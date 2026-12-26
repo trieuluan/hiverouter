@@ -1,4 +1,4 @@
-import { policies } from "@/sse/services/autoPolicy.js";
+import { policies, allowsComboFallback } from "@/sse/services/autoPolicy.js";
 import { codexCatalog } from "@/lib/codexCatalog";
 import { mergeCatalogs } from "@/shared/utils/mergeCodexCatalogs";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind } from "@/shared/constants/models";
@@ -853,12 +853,18 @@ export async function GET(request) {
     const models = await buildModelsList([LLM_KIND], { skipDynamicFetch });
     if (!skipDynamicFetch) {
       const { getSettings } = await import("@/lib/localDb");
-      if ((await getSettings()).autoRouting === true) {
+      const settings = await getSettings();
+      if (settings.autoRouting === true) {
         const aliases = await getModelAliases();
         for (const policy of policies) {
           const id = "auto/" + policy;
           if (!Object.hasOwn(aliases, id) && !models.some(m => m.id === id)) {
-            models.push({ id, owned_by:"hiverouter-auto", object:"model" });
+            models.push({
+              id,
+              owned_by: "hiverouter-auto",
+              combo_fallback: allowsComboFallback(policy, settings.autoMaxPrice),
+              object: "model",
+            });
           }
         }
       }
