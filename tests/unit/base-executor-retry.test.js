@@ -145,3 +145,13 @@ describe("BaseExecutor.execute — computeRetryDelay hook veto", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
+
+it("lets Auto own failover without retrying the same upstream", async () => {
+  const ex = makeExec({ baseUrl: "https://x/api", retry: { 503: { attempts: 3, delayMs: 0 } } });
+  const args = { model: "m", body: {}, stream: true, credentials: creds, autoAttempt: true };
+  fetchMock.mockResolvedValueOnce(res(503)).mockRejectedValueOnce(new Error("socket reset"));
+  expect((await ex.execute(args)).response.status).toBe(503);
+  expect(fetchMock).toHaveBeenCalledTimes(1);
+  await expect(ex.execute(args)).rejects.toThrow("socket reset");
+  expect(fetchMock).toHaveBeenCalledTimes(2);
+});

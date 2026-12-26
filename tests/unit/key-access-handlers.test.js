@@ -128,7 +128,7 @@ describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handle
     expect(result.headers.get("x-hiverouter-request-id")).toBeTruthy();
     expect(mocks.handleChatCore).toHaveBeenCalledTimes(1);
   });
-  it("uses the authorized old combo only for an empty Auto pool", async () => {
+  it("uses the authorized old combo for an empty Auto pool", async () => {
     fx.auto = true;
     fx.keys["sk-combo"].access.allow.push("auto/fast");
     const fallback = await chat("auto/fast~Main", "sk-combo");
@@ -140,7 +140,18 @@ describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handle
     expect(direct.status).toBe(200);
     expect(direct.headers.has("x-hiverouter-fallback")).toBe(false);
   });
-  it("does not replay a failed provider call on the backup combo", async () => {
+  it("moves to the authorized backup after 503 without calling its failed member again", async () => {
+    fx.auto = true;
+    fx.keys["sk-combo"].access.allow.push("auto/fast", "openai/model-a");
+    mocks.handleChatCore.mockResolvedValueOnce({
+      success: false, status: 503, error: "reset", response: new Response(null, { status: 503 }),
+    });
+    const response = await chat("auto/fast~Main", "sk-combo");
+    expect(response.headers.get("x-hiverouter-fallback")).toBe("Main");
+    expect(await response.text()).toContain("from-model-b");
+    expect(mocks.handleChatCore.mock.calls.map(([arg]) => arg.modelInfo.model)).toEqual(["model-a", "model-b"]);
+  });
+  it("does not replay a non-retryable provider error on the backup combo", async () => {
     fx.auto = true;
     fx.keys["sk-combo"].access.allow.push("auto/fast", "openai/model-a");
     const response = await chat("auto/fast~Main", "sk-combo");

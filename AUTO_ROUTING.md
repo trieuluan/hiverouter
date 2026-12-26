@@ -21,9 +21,12 @@ client key, session, context size and tools.
 
 The optional price ceiling is the sum of published input and output rates
 for one million tokens each. An unknown rate fails this filter. The ceiling
-does not limit total spend. Empty eligible pools return HTTP 503. Transient
-errors allow up to three candidates before output. A tool continuation uses
-one candidate. Session preferences expire after 30 minutes in memory.
+does not limit total spend. Auto tries up to three distinct eligible models before
+output on HTTP 429, 502, 503, 504 or a connection failure. A recorded
+transport failure puts that model on cooldown for 60 seconds for the same
+client. An active tool exchange or a provider-managed continuation uses
+one candidate. A new user message after previous tool turns can switch
+models. Once text or a tool call starts streaming, Auto never retries. Session preferences expire after 30 minutes in memory.
 
 ## Independent learning
 
@@ -51,16 +54,17 @@ fields. No prompts, code, logs or task descriptions are needed.
 ## Optional backup combo
 
 Use `auto/balanced~coder` to request Auto first and the existing `coder` combo
-only if no model qualifies before the first attempt. The part after `~` is a
+if no model qualifies or all safe attempts fail transiently. The part after `~` is a
 combo name of 1–64 ASCII letters, digits, underscores or hyphens. The router
 resolves the current combo members and applies its configured strategy.
 The response header `x-hiverouter-fallback` names the combo when used.
 Both the policy and combo must be authorized. A missing or unauthorized
-backup leaves the original empty-pool error intact.
+backup preserves the last upstream error, or HTTP 503 for an empty pool.
+The combo skips endpoints already tried by Auto on this request.
 
 Check `combo_fallback` on each Auto entry from `/v1/models`. A price cap,
 Local and Free prevent using an unconstrained combo. The router also skips
-fallback for 1M-marked requests, tool results, response continuations and
+fallback for 1M-marked requests, active tool results, hosted tools, response continuations and
 aborted requests. Disabling Auto disables these routes. Plain combos are
 unchanged. HiveDeck remembers the previous combo for each role independently.
 

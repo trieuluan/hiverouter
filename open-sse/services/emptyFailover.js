@@ -38,6 +38,7 @@ export function deltaHasClientContent(delta) {
   const c = delta.content;
   if (typeof c === "string" && c.length > 0) return true;
   if (Array.isArray(c) && c.length > 0) return true;
+  if (delta.function_call) return true;
   if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) return true;
   // OpenAI "Responses" style / non-chat deltas occasionally use output_text
   if (typeof delta.output_text === "string" && delta.output_text.length > 0) return true;
@@ -61,7 +62,7 @@ function inspectClaudeEvent(obj) {
     if (d.type === CLAUDE_DELTA.INPUT_JSON && nonEmptyString(d.partial_json)) content = true;
   } else if (obj.type === CLAUDE_EVENT.CONTENT_BLOCK_START) {
     const b = obj.content_block || {};
-    if (b.type === CLAUDE_BLOCK.TOOL_USE) content = true;
+    if (b.type === CLAUDE_BLOCK.TOOL_USE || b.type === "server_tool_use") content = true;
     if (b.type === CLAUDE_BLOCK.TEXT && nonEmptyString(b.text)) content = true;
   } else if (obj.type === CLAUDE_EVENT.MESSAGE_DELTA && obj.delta?.stop_reason) {
     // refusal → content_filter (the translator renders content_filter as refusal for Claude clients)
@@ -91,7 +92,7 @@ function inspectResponsesEvent(obj) {
       break;
     case RESPONSES_EVENT.OUTPUT_ITEM_ADDED:
     case RESPONSES_EVENT.OUTPUT_ITEM_DONE:
-      content = RESPONSES_TOOL_ITEMS.has(obj.item?.type);
+      content = RESPONSES_TOOL_ITEMS.has(obj.item?.type) || /_call$/.test(obj.item?.type);
       break;
     case RESPONSES_EVENT.COMPLETED:
       finishReason = OPENAI_FINISH.STOP;

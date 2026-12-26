@@ -90,6 +90,55 @@ export async function candidates(options, access, client) {
 }
 
 const pins = new Map();
+
+// A new user turn may contain old tool results in its history. Only replay a
+// stateless inference request, never an active tool exchange or hosted action.
+function requiresContinuity(body) {
+  if (body.previous_response_id || body.conversation || body.background || body.mcp_servers?.length)
+    return true;
+  if (body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type))) return true;
+  const messages = body.messages ?? body.input;
+  if (!Array.isArray(messages)) return false;
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg || typeof msg !== "object") continue;
+    if (
+      msg.role === "tool" ||
+      msg.role === "function" ||
+      msg.tool_call_id ||
+      msg.tool_calls?.length ||
+      msg.function_call ||
+      /(_call|_call_output|tool_result|tool_use)$/.test(msg.type)
+    )
+      return true;
+    if (
+      Array.isArray(msg.content) &&
+      msg.content.some((part) => /(?:tool_use|tool_result|_call|_call_output)$/.test(part?.type))
+    )
+      return true;
+    if (msg.role === "user") return false;
+  }
+  return false;
+}
+
+async function sendAttempt(send, model, signal, continuation) {
+  try {
+    return await send(model, continuation);
+  } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError") throw error;
+    const code = error?.cause?.code ?? error?.code;
+    if (
+      !/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|ENOTFOUND|UND_ERR_(CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET))$/.test(
+        code,
+      ) &&
+      error?.name !== "TimeoutError" &&
+      error?.message !== "fetch failed"
+    )
+      throw error;
+    return Response.json({ error: { message: "Upstream connection failed" } }, { status: 502 });
+  }
+}
+
 export async function dispatchAuto({
   request,
   body,
@@ -133,33 +182,39 @@ export async function dispatchAuto({
       { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
       { status: 503 },
     );
-  const toolChain = JSON.stringify(body.messages || body.input || []).match(
-    /"tool_call_id"|"tool_result"|"function_call_output"/,
-  );
-  if (!ranked.length || ranked[0].reason) {
-    // An ordinary combo can call external, paid models or a fusion judge.
-    // Never relax hard constraints, replay tool results, or retry a sent request.
-    if (
-      onEmpty &&
-      !toolChain &&
-      !body.previous_response_id &&
-      !request.signal?.aborted &&
-      !contextMarker &&
-      allowsComboFallback(policy, settings.autoMaxPrice)
-    ) {
-      return (await onEmpty()) ?? fail();
-    }
-    return fail();
+  const continuation = requiresContinuity(body);
+  const excluded = new Set();
+  const attempts = [];
+  const seen = new Set();
+  for (const m of ranked) {
+    const key = m.provider + "/" + m.model;
+    if (m.reason === "Quota cooldown" || m.reason === "Connection cooldown") excluded.add(key);
+    if (m.reason || excluded.has(key) || seen.has(key) || attempts.length >= (continuation ? 1 : 3)) continue;
+    seen.add(key);
+    attempts.push(m);
   }
-  if (toolChain && pin && ranked[0].id !== pin.id) return fail();
-  const attempts = ranked.filter((m) => !m.reason).slice(0, toolChain ? 1 : 3);
+  const backup = async () => {
+    if (
+      !onEmpty ||
+      continuation ||
+      contextMarker ||
+      request.signal?.aborted ||
+      !allowsComboFallback(policy, settings.autoMaxPrice)
+    )
+      return null;
+    return onEmpty(excluded);
+  };
+  if (!attempts.length) return (await backup()) ?? fail();
+  if (continuation && pin && attempts[0].id !== pin.id) return fail();
   for (const [index, m] of attempts.entries()) {
+    if (request.signal?.aborted) return new Response(null, { status: 499 });
     const id = randomUUID(),
       start = Date.now();
-    let response = await send(m);
+    let response = await sendAttempt(send, m, request.signal, continuation);
     if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
       const peek = await peekStreamForContent(response.body);
       if (peek.outcome === "empty" && !isNoRetryFinish(peek.finishReason)) {
+        await peek.reader.cancel().catch(() => {});
         response = Response.json(
           { error: { code: "empty_stream", message: "Upstream returned no content" } },
           { status: 502 },
@@ -193,9 +248,18 @@ export async function dispatchAuto({
         console.warn("Auto telemetry unavailable", e.message);
       }
     }
-    if (retry && !request.signal?.aborted && !toolChain && index + 1 < attempts.length) {
-      await response.body?.cancel().catch(() => {});
-      continue;
+    if (retry && !request.signal?.aborted && !continuation) {
+      excluded.add(m.provider + "/" + m.model);
+      if (index + 1 === attempts.length) {
+        const result = await backup();
+        if (result) {
+          await response.body?.cancel().catch(() => {});
+          return result;
+        }
+      } else {
+        await response.body?.cancel().catch(() => {});
+        continue;
+      }
     }
     if (response.ok && pinKey) {
       if (pins.size >= 1000) pins.delete(pins.keys().next().value);

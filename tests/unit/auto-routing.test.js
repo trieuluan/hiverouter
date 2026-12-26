@@ -7,7 +7,10 @@ vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({
 }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ autoRouting: true, autoFeedback: true }),
-  getProviderConnections: async () => [{ provider: "test" }, ...(ctx.local ? [{ provider: "ollama-local" }] : [])],
+  getProviderConnections: async () => [
+    { provider: "test" },
+    ...(ctx.local ? [{ provider: "ollama-local" }] : []),
+  ],
   getPricingForModel: async () => null,
 }));
 vi.mock("@/app/api/v1/models/route.js", () => ({
@@ -133,10 +136,116 @@ it("expires idle preferences even on tool continuations", async () => {
   }
 });
 
-it("upgrades old Auto attempts and preserves existing verified outcomes",async()=>{
+it("upgrades old Auto attempts and preserves existing verified outcomes", async () => {
   ctx.db.run("CREATE TABLE auto_attempts (id TEXT PRIMARY KEY, verdict TEXT)");
   ctx.db.run("INSERT INTO auto_attempts VALUES ('old','pass')");
   await store();
   await store();
-  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({id:"old",verdict:"pass",task:"general"});
+  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({ id: "old", verdict: "pass", task: "general" });
+});
+
+function route(send, body, onEmpty, extra = {}) {
+  return dispatchAuto({
+    request: new Request("http://localhost", { headers: { "x-api-key": "one" } }),
+    policy: "best",
+    required: [],
+    settings: {},
+    body,
+    send,
+    onEmpty,
+    ...extra,
+  });
+}
+
+it("switches after a reset on a new user turn with historical tools", async () => {
+  const send = vi
+    .fn()
+    .mockRejectedValueOnce(new TypeError("fetch failed", { cause: { code: "ECONNRESET" } }))
+    .mockResolvedValueOnce(new Response("OK"));
+  const r = await route(send, {
+    messages: [
+      { role: "assistant", content: [{ type: "tool_use", id: "1" }] },
+      { role: "user", content: [{ type: "tool_result", tool_use_id: "1" }] },
+      { role: "assistant", content: "done" },
+      { role: "user", content: "next question" },
+    ],
+  });
+  expect(await r.text()).toBe("OK");
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/a", "test/b"]);
+  expect((await candidates({}, null, "one")).find((m) => m.id === "test/a").reason).toBe(
+    "Connection cooldown",
+  );
+});
+
+it.each([429, 502, 503, 504])("uses the backup once after %i, excluding failed targets", async (status) => {
+  const send = vi.fn(async () => new Response(null, { status }));
+  const backup = vi.fn(async () => new Response("backup"));
+  expect(await (await route(send, {}, backup)).text()).toBe("backup");
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(backup).toHaveBeenCalledTimes(1);
+  expect(backup.mock.calls[0][0]).toEqual(new Set(["test/a", "test/b"]));
+});
+
+it.each([
+  { previous_response_id: "old" },
+  { conversation: "old" },
+  { messages: [{ role: "user", content: [{ type: "tool_result", tool_use_id: "1" }] }] },
+  { input: [{ type: "function_call_output", call_id: "1" }] },
+  { input: [{ type: "custom_tool_call_output", call_id: "1" }] },
+  { messages: [{ role: "assistant", tool_calls: [{}] }] },
+  { messages: [{ role: "tool", tool_call_id: "1" }] },
+  { mcp_servers: [{}] },
+])("does not resubmit active continuations %j", async (body) => {
+  const send = vi.fn(async () => new Response(null, { status: 503 }));
+  const backup = vi.fn();
+  expect((await route(send, body, backup)).status).toBe(503);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it.each([
+  { choices: [{ delta: { function_call: { name: "lookup" } } }] },
+  { type: "content_block_start", content_block: { type: "server_tool_use", id: "t" } },
+  { choices: [{ delta: { tool_calls: [{ id: "t" }] } }] },
+  { type: "content_block_start", content_block: { type: "tool_use", id: "t" } },
+  { type: "response.output_item.added", item: { type: "function_call", call_id: "t" } },
+])("commits a tool event even if the next read fails %j", async (event) => {
+  const backup = vi.fn();
+  const send = vi.fn(
+    async () =>
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(new TextEncoder().encode("data: " + JSON.stringify(event) + "\n\n"));
+          },
+          pull(c) {
+            c.error(new Error("connection reset"));
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      ),
+  );
+  const reader = (await route(send, {}, backup)).body.getReader();
+  expect((await reader.read()).done).toBe(false);
+  await expect(reader.read()).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("keeps the last upstream error when a backup is unavailable", async () => {
+  const backup = vi.fn(async () => null);
+  const r = await route(async () => new Response("reset", { status: 503 }), {}, backup);
+  expect(r.status).toBe(503);
+  expect(await r.text()).toBe("reset");
+});
+it("stops on cancellation", async () => {
+  const controller = new AbortController();
+  const backup = vi.fn();
+  const send = vi.fn(async () => {
+    controller.abort();
+    return new Response(null, { status: 502 });
+  });
+  await route(send, {}, backup, { request: new Request("http://localhost", { signal: controller.signal }) });
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
 });

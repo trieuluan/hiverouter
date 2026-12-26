@@ -28,6 +28,9 @@ export function rankModels(
       if (e.verdict === "pass") s.pass += weight;
     }
     if (e.status === 429) s.until = Math.max(s.until, e.at + 60000);
+    if ([502, 503, 504].includes(e.status)) {
+      s.connectionUntil = Math.max(s.connectionUntil || 0, e.at + 60000);
+    }
     stats.set(e.model, s);
   }
   return pool
@@ -51,7 +54,9 @@ export function rankModels(
                 ? "Price limit"
                 : s?.until > now
                   ? "Quota cooldown"
-                  : null;
+                  : s?.connectionUntil > now
+                    ? "Connection cooldown"
+                    : null;
       const cost = price == null ? 1 : price / (price + 10);
       const points = {
         session: sticky === m.id ? 100 : 0,

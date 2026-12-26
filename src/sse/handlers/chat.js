@@ -154,12 +154,13 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      const onEmpty = async () => {
+      const onEmpty = async (excluded) => {
         const members = await getComboModels(fallback);
         if (!members?.length || (await enforceKeyAccess(keyAccess, fallback)) || request.signal?.aborted) {
           return null;
         }
-        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, context);
+        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, { ...context, excluded });
+        if (!response) return null;
         const headers = new Headers(response.headers);
         headers.set("x-hiverouter-fallback", fallback);
         return new Response(response.body, { status: response.status, headers });
@@ -168,7 +169,7 @@ export async function handleChat(request, clientRawRequest = null) {
         request, body, access: keyAccess, policy, required: detectRequiredCapabilities(body),
         sessionId, settings, contextMarker,
         onEmpty: fallback ? onEmpty : null,
-        send: m => handleSingleModelChat({ ...body, model: m.id }, m.id, context, null, m),
+        send: (m, continuation) => handleSingleModelChat({ ...structuredClone(body), model: m.id }, m.id, { ...context, continuation }, null, m),
       });
     }
   }
@@ -203,7 +204,14 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   const { clientRawRequest, settings, keyAccess, sessionId, deferUnsupported } = context;
   if (!Array.isArray(comboModels)) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid combo members");
   const path = new Set(context.path).add(modelStr);
-  const members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
+  let members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
+  // Resolve aliases before comparing so a combo cannot immediately retry a
+  // failed Auto endpoint under a different name. Nested combos inherit the set.
+  if (context.excluded?.size) {
+    const resolved = await Promise.all(members.map(m => getModelInfo(m)));
+    members = members.filter((_, i) => !context.excluded.has(resolved[i].provider + "/" + resolved[i].model));
+    if (!members.length && !context.path) return null;
+  }
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
 
   const comboCfg = settings.comboStrategies?.[modelStr] || {};
@@ -298,6 +306,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   }
 
   const { provider, model } = modelInfo;
+  if (context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
+    return errorResponse(503, "Route unavailable");
+  }
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -372,6 +383,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     const result = await handleChatCore({
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
+      // Auto owns retries. Never multiply its attempts at the transport layer.
+      autoAttempt: Boolean(resolved || context.excluded),
       accountChanged: excludeConnectionIds.size > 0,
       credentials: refreshedCredentials,
       log,
@@ -421,6 +434,10 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     if (result.success) {
       return meterResponse(result.response, request?.headers?.get("x-hiverouter-request"),
         provider, model, (...args) => getPricingForModel(...args), meterId);
+    }
+
+    if (context.continuation || ((resolved || context.excluded) && [502, 503, 504].includes(result.status))) {
+      return result.response;
     }
 
     // A catalog miss affects only this model and account, not the account's quota.

@@ -21,3 +21,8 @@ it("learns without feedback, decays and never interprets transport as task succe
   expect(ranked[1].quality).toBeNull();
   expect(rankModels(pool, events, { now: 70000, sticky: "a" })[0].reason).toBeNull();
 });
+it("expires transport cooldown after one minute even on a sticky session",()=>{
+  const events=[{model:"a",status:503,ok:0,at:100,ms:15}];
+  expect(rankModels(pool, events,{now:60099,sticky:"a"})[0].id).toBe("b");
+  expect(rankModels(pool, events,{now:60100,sticky:"a"})[0].id).toBe("a");
+});

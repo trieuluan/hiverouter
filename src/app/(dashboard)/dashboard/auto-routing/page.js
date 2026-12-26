@@ -178,6 +178,7 @@ export default function AutoRouting() {
           "Not verified free": "Chưa xác minh miễn phí",
           "Not verified local": "Không xác minh được chạy cục bộ",
           "Price limit": "Vượt trần hoặc chưa có giá",
+          "Connection cooldown": "Tạm bỏ qua do lỗi kết nối",
           "Quota cooldown": "Đang chờ hạn mức",
           "Context limit": "Giới hạn ngữ cảnh",
         }[value] || value
@@ -425,8 +426,8 @@ export default function AutoRouting() {
               <StableText active={allowsComboFallback(data.policy, data.autoMaxPrice) ? 0 : 1}>
                 {[
                   t(
-                    "If no model qualifies, an assigned backup combo can run.",
-                    "Nếu không có model phù hợp, Router có thể dùng combo dự phòng đã gán.",
+                    "An assigned combo can take over if no model qualifies or safe retries fail.",
+                    "Có thể dùng combo dự phòng khi không có model phù hợp hoặc đã thử lại an toàn mà vẫn lỗi.",
                   ),
                   t(
                     "The policy or price cap blocks combo fallback.",
