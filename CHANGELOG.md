@@ -1,3 +1,10 @@
+# v0.6.9 (2026-12-27)
+
+- Rank Auto candidates with little history using comparable model generations, task capabilities and matching Aider Polyglot coding results. Verified outcomes gain weight for each task as history grows.
+- Preview general, coding, planning, review and reasoning requests. Expand **Why?** in HiveRouter or the embedded HiveDeck dashboard to inspect score components.
+- Refresh public coding results alongside the model catalog. Set `MODEL_CATALOG_SYNC=off` to disable background catalog updates.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.9` and restart HiveRouter.
+
 # v0.6.8 (2026-12-27)
 
 - Keep Auto Routing rankings, search, expanded settings and scroll position in place during background refreshes in HiveRouter and HiveDeck.
