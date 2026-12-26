@@ -62,6 +62,11 @@ function validatePromptConfig(config) {
 export async function PATCH(request) {
   try {
     const body = await request.json();
+    if ((body.autoExploration !== undefined && typeof body.autoExploration !== "boolean") ||
+        ["autoExplorePercent", "autoDiscoverPercent"].some((key) => body[key] !== undefined &&
+          (!Number.isInteger(body[key]) || body[key] < 0 || body[key] > 100))) {
+      return NextResponse.json({ error: "Invalid exploration settings" }, { status: 400 });
+    }
     if (body.customPromptConfig !== undefined) {
       const error = validatePromptConfig(body.customPromptConfig);
       if (error) return NextResponse.json({ error }, { status: 400 });

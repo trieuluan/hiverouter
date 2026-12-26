@@ -141,7 +141,7 @@ it("upgrades old Auto attempts and preserves existing verified outcomes", async 
   ctx.db.run("INSERT INTO auto_attempts VALUES ('old','pass')");
   await store();
   await store();
-  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({ id: "old", verdict: "pass", task: "general" });
+  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({ id: "old", verdict: "pass", task: "general", mode: "exploit" });
 });
 
 function route(send, body, onEmpty, extra = {}) {
@@ -248,4 +248,23 @@ it("stops on cancellation", async () => {
   await route(send, {}, backup, { request: new Request("http://localhost", { signal: controller.signal }) });
   expect(send).toHaveBeenCalledTimes(1);
   expect(backup).not.toHaveBeenCalled();
+});
+
+it("explores only on a fresh request, pins the choice, and never probes", async () => {
+  const send = vi.fn(async () => new Response("ok"));
+  const body = { messages: [{ role: "user", content: "hello" }] };
+  await run(send, null, body, "initial");
+  const settings = { autoExplorePercent: 100, autoDiscoverPercent: 100 };
+  const start = (sessionId, payload = body) => dispatchAuto({
+    request: new Request("http://localhost", { headers: { "x-api-key": "one" } }),
+    body: payload, policy: "balanced", required: [], sessionId, settings, send,
+  });
+  const r = await start("next");
+  expect(r.headers.get("x-hiverouter-selection")).toBe("discover");
+  expect(r.headers.get("x-9router-model")).toBe("test/b");
+  expect((await start("next")).headers.get("x-hiverouter-selection")).toBe("pinned");
+  const tool = await start("other", { messages: [{role:"tool",content:"result"}] });
+  expect(tool.headers.get("x-hiverouter-selection")).toBe("exploit");
+  expect(send).toHaveBeenCalledTimes(4);
+  expect(ctx.db.get("SELECT count(*) AS n FROM auto_attempts WHERE mode='discover'").n).toBe(1);
 });

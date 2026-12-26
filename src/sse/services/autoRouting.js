@@ -1,3 +1,4 @@
+import { choose, freshTurn } from "./exploration.js";
 import { requestTask } from "./coldRanking.js";
 import { readFile } from "node:fs/promises";
 import { DATA_DIR } from "@/lib/dataDir.js";
@@ -25,6 +26,9 @@ export async function store() {
   if (!db.all("PRAGMA table_info(auto_attempts)").some((column) => column.name === "task")) {
     db.run("ALTER TABLE auto_attempts ADD COLUMN task TEXT NOT NULL DEFAULT 'general'");
   }
+  if (!db.all("PRAGMA table_info(auto_attempts)").some((column) => column.name === "mode")) {
+    db.run("ALTER TABLE auto_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'exploit'");
+  }
   initialized.add(db);
   return db;
 }
@@ -38,7 +42,7 @@ export async function clientId(request) {
 export async function candidates(options, access, client) {
   const db = await store();
   const events = db.all(
-    "SELECT model,at,ms,status,ok,verdict,task FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
+    "SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
     [client],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
@@ -183,12 +187,14 @@ export async function dispatchAuto({
       { status: 503 },
     );
   const continuation = requiresContinuity(body);
+  const pick = !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
+  const ordered = pick ? [pick.model, ...ranked] : ranked;
   const excluded = new Set();
   const attempts = [];
   const seen = new Set();
-  for (const m of ranked) {
+  for (const m of ordered) {
     const key = m.provider + "/" + m.model;
-    if (m.reason === "Quota cooldown" || m.reason === "Connection cooldown") excluded.add(key);
+    if (m.reason === "Quota cooldown" || m.reason === "Connection cooldown" || m.reason === "Quality cooldown") excluded.add(key);
     if (m.reason || excluded.has(key) || seen.has(key) || attempts.length >= (continuation ? 1 : 3)) continue;
     seen.add(key);
     attempts.push(m);
@@ -226,12 +232,13 @@ export async function dispatchAuto({
         });
       }
     }
+    const mode = index ? "failover" : pick?.mode ?? (pin?.id === m.id ? "pinned" : "exploit");
     const status = response.status;
     const ms = Date.now() - start;
     const retry = [429, 502, 503, 504].includes(status);
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
-        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task) VALUES (?,?,?,?,?,?,?,?)", [
+        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode) VALUES (?,?,?,?,?,?,?,?,?)", [
           id,
           client,
           m.id,
@@ -240,6 +247,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
+          mode,
         ]);
         db.run(
           "DELETE FROM auto_attempts WHERE rowid <= (SELECT rowid FROM auto_attempts ORDER BY rowid DESC LIMIT 1 OFFSET 10000)",
@@ -266,6 +274,7 @@ export async function dispatchAuto({
       pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
     }
     const headers = new Headers(response.headers);
+    headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);
     headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + m.model);
     return new Response(response.body, { headers, status });

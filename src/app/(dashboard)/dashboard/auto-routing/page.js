@@ -179,10 +179,47 @@ export default function AutoRouting() {
           "Not verified local": "Không xác minh được chạy cục bộ",
           "Price limit": "Vượt trần hoặc chưa có giá",
           "Connection cooldown": "Tạm bỏ qua do lỗi kết nối",
+          "Quality cooldown": "Tạm nghỉ sau các đánh giá không đạt",
           "Quota cooldown": "Đang chờ hạn mức",
           "Context limit": "Giới hạn ngữ cảnh",
         }[value] || value
       : value;
+  function statusBadge(m) {
+    const r = m.ranking;
+    if (!r?.state) return null;
+    const [label, color] = {
+      proven: [t("Proven", "Đã chứng minh"), "text-emerald-500"],
+      exploring: [t("Exploring", "Đang khám phá"), "text-sky-500"],
+      insufficient: [t("Insufficient data", "Chưa đủ dữ liệu"), "text-text-muted"],
+      recheck: [t("Reassessing", "Đánh giá lại"), "text-amber-500"],
+      excluded: [t("Excluded", "Tạm loại"), "text-red-500"],
+    }[r.state];
+    return (
+      <div className="mt-1 flex flex-wrap items-center gap-x-2 font-sans text-xs">
+        <span className={color}>{label}</span>
+        <span className={muted}>{r.verified} {t("verified", "đã xác minh")}</span>
+      </div>
+    );
+  }
+
+  function explorationInput(key, label) {
+    return (
+      <label className="flex items-center justify-between gap-2 text-xs">
+        {label}
+        <span className="whitespace-nowrap">
+          <input key={data[key]} type="number" min="0" max="100" step="1" required
+            className="w-16 rounded border border-border bg-surface p-1.5 text-right"
+            disabled={busy || loading || !data.autoExploration || !data.autoLearning}
+            defaultValue={data[key]} onKeyDown={(e) => { if (e.key === "Enter") e.currentTarget.blur(); }}
+            onBlur={(e) => {
+              if (e.target.validity.valid) save(key, e.target.valueAsNumber);
+              else e.target.value = String(data[key]);
+            }} /> %
+        </span>
+      </label>
+    );
+  }
+
   function explanation(m) {
     const r = m.ranking;
     if (!r || m.reason) return null;
@@ -445,11 +482,24 @@ export default function AutoRouting() {
               </span>
             </summary>
             <div className="grid gap-4 mt-4">
+              <div className="grid gap-2 rounded-lg border border-border p-3">
+                {toggle("autoExploration", t("Explore comparable models", "Khám phá model tương đương"))}
+                <p className={muted}>
+                  {!data.autoLearning ? t("Enable local recording to explore.", "Bật ghi lịch sử để khám phá.") :
+                    t("Only at the start of a task. The rate falls as verified results accumulate. No extra requests.",
+                      "Chỉ thử khi bắt đầu tác vụ. Tỷ lệ giảm khi có thêm kết quả xác minh. Không gửi thêm yêu cầu.")}
+                </p>
+                {explorationInput("autoExplorePercent", t("Initial exploration rate", "Tỷ lệ khám phá ban đầu"))}
+                {explorationInput("autoDiscoverPercent", t("Share of exploration reserved for new models", "Phần khám phá dành cho model mới"))}
+              </div>
               {toggle("autoLearning", t("Record attempts locally", "Ghi lịch sử trên máy"))}
               {toggle(
                 "autoFeedback",
                 t("Accept verified feedback from API keys", "Nhận phản hồi đã xác minh từ API key"),
               )}
+              <p className={muted}>{data.keyed
+                ? t("History for the current API key.", "Lịch sử của API key hiện tại.")
+                : t("Preview uses unkeyed history. Each API key learns separately.", "Bản xem trước dùng lịch sử không có key. Mỗi API key học riêng.")}</p>
               <form
                 className="flex flex-wrap gap-3 items-center"
                 onSubmit={(e) => {
@@ -546,6 +596,7 @@ export default function AutoRouting() {
                       <td className="pl-3">{query ? "·" : i + 1}</td>
                       <td className="p-3 break-all font-mono">
                         {m.id}
+                        {statusBadge(m)}
                         {explanation(m)}
                         <div className={"md:hidden " + muted}>
                           {latency(m)} · {quality(m)} · {price(m.price)}

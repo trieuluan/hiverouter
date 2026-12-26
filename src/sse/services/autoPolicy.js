@@ -18,12 +18,28 @@ export function rankModels(
   const stats = new Map();
   for (const e of events) {
     const weight = 2 ** (-Math.max(0, now - e.at) / 86400000);
-    const s = stats.get(e.model) || { n: 0, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
+    const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
+    if ((e.task || "general") === task) {
+      s.visits += weight;
+      if (e.mode && e.mode !== "pinned" && e.at > (s.modeAt ?? -1)) {
+        s.modeAt = e.at;
+        s.mode = e.mode;
+      }
+      if (e.at > s.last) {
+        s.last = e.at;
+        s.failed = !e.ok || e.verdict === "fail";
+      }
+    }
     s.n++;
     s.w += weight;
     s.latency += weight * e.ms;
     if (!e.ok) s.errors += weight;
     if ((e.task || "general") === task && (e.verdict === "pass" || e.verdict === "fail")) {
+      if (e.at > (s.judgedAt ?? -1)) {
+        s.judgedAt = e.at;
+        s.lastFailed = e.verdict === "fail";
+      }
+      s.verified++;
       s.judged += weight;
       if (e.verdict === "pass") s.pass += weight;
     }
@@ -42,6 +58,8 @@ export function rankModels(
       const latency = ((s?.latency || 0) + 6000) / ((s?.w || 0) + 3);
       const errors = (s?.errors || 0) / ((s?.w || 0) + 2);
       const missing = needs.find((k) => !m.capabilities?.[k]);
+      const poor = s?.judged >= 3 && s.pass / s.judged < 0.3;
+      const cooling = poor && s.lastFailed && now - s.judgedAt < 3600000 && m.id !== sticky;
       const reason = missing
         ? "Missing " + missing
         : minContext && (m.context == null ? minContext > 4096 : m.context < minContext)
@@ -56,7 +74,7 @@ export function rankModels(
                   ? "Quota cooldown"
                   : s?.connectionUntil > now
                     ? "Connection cooldown"
-                    : null;
+                    : cooling ? "Quality cooldown" : null;
       const cost = price == null ? 1 : price / (price + 10);
       const points = {
         session: sticky === m.id ? 100 : 0,
@@ -66,7 +84,17 @@ export function rankModels(
         quality: ((quality ?? cold.prior) - 0.5) * (policy === "best" ? 5 : 1),
       };
       const score = Object.values(points).reduce((sum, n) => sum + n, 0);
+      const state = reason ? "excluded"
+        : s?.failed || poor ? "recheck"
+        : s?.judged >= 3 && quality >= 0.65 ? "proven"
+        : ["explore","discover","recheck"].includes(s?.mode) ? "exploring"
+        : "insufficient";
       const ranking = {
+        state,
+        visits: s?.visits || 0,
+        evidence: s?.judged || 0,
+        verified: s?.verified || 0,
+        lastMode: s?.mode || null,
         ...cold,
         task,
         pinned: sticky === m.id,

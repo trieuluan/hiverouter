@@ -37,6 +37,24 @@ inspection. Transport success alone leaves task quality unknown. Turning off
 recording stops new samples and feedback. Existing samples can still affect
 ranking. Disable Auto to stop using these policies.
 
+## Exploration and exploitation
+
+With recording enabled, Auto first establishes a baseline per API key and task
+type. On a fresh task the initial exploration rate defaults to 20%. One quarter
+of those draws is reserved for unseen alternatives when available. The rest
+use ranking plus a confidence bonus that decreases with visits and verified
+results. Unseen candidates can also win this comparison. The effective rate is
+the initial rate divided by the square root of (1 + leader evidence / 4).
+Set both percentages in Auto Routing or turn exploration off. A preview
+shows the deterministic order and never sends a probe.
+
+All candidates must pass normal filters and be close in prior capability.
+Existing pins, chat history and tool continuations skip exploration. The
+response header `x-hiverouter-selection` identifies exploit, explore, discover,
+recheck, pinned or failover. A model with at least three weighted outcomes,
+a pass rate below 30% and a recent failed check cools down for one hour on
+new tasks. Transport success alone does not count as a verified result.
+
 ## Optional HiveDeck feedback
 
 Enable recording and **Accept verified feedback from keys**. Use a dedicated
@@ -49,7 +67,9 @@ POST /api/routing/feedback/v1 accepts a structured result for a successful
 request made with the same key within seven days. Use the response header
 x-hiverouter-request-id, one stable event UUID and increasing integer revisions.
 A verdict of unknown withdraws the quality signal. The endpoint rejects extra
-fields. No prompts, code, logs or task descriptions are needed.
+fields. HiveDeck attributes a verified execution once, using the first Auto
+receipt when all successful inference turns identify the same model and port.
+Mixed or unattributable executions are skipped. No prompts, code, logs or task descriptions are needed.
 
 ## Optional backup combo
 
