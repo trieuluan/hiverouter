@@ -1,3 +1,10 @@
+# v0.6.11 (2026-12-27)
+
+- Report context limits for dynamically discovered models using the provider and full model ID. Preserve explicit provider limits when refreshing the catalog.
+- Omit the context window header when only a routing default is available, so clients can show an unknown limit.
+- The next catalog sync rebuilds the local snapshot even if the upstream ETag has stayed the same.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.11` and restart HiveRouter.
+
 # v0.6.10 (2026-12-27)
 
 - Auto can try up to three eligible models after connection failures or HTTP 429, 502, 503 and 504 responses before using the configured backup combo. The combo skips endpoints already tried.
