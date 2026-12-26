@@ -63,3 +63,26 @@ Local and Free prevent using an unconstrained combo. The router also skips
 fallback for 1M-marked requests, tool results, response continuations and
 aborted requests. Disabling Auto disables these routes. Plain combos are
 unchanged. HiveDeck remembers the previous combo for each role independently.
+
+## Cold start and ranking explanations
+
+Use the preview task selector to inspect general, coding, planning, review or
+reasoning scores. The selector only affects the preview. Live requests infer
+a category locally from the latest user turn and reasoning options. Only
+the category is added to attempt records. Old records count as general.
+Latency, cooldown and errors are shared across tasks within the same client.
+
+The neutral estimate is 50%. Numeric generations within the same provider,
+family and variant shift it by at most 3 percentage points either way.
+Reasoning and tool capabilities can add 3 and 2 points for relevant tasks.
+A matching [Aider Polyglot](https://github.com/Aider-AI/aider/blob/main/aider/website/_data/polyglot_leaderboard.yml)
+coding score adjusts it by up to 15 points. The background catalog sync downloads
+the public leaderboard and averages exact-ID two-attempt results on 225 exercises.
+It sends no local IDs or requests. Set MODEL_CATALOG_SYNC=off to stop updates.
+Missing data contributes no bonus or penalty. The last successful snapshot
+is kept in auto-aider.json in the data directory.
+
+The estimate carries the weight of four verified outcomes. Recent verified
+results for that task gradually take precedence. The quality field stays
+empty until a verdict exists. Expand Why in any eligible row to inspect
+the score components. Lower known prices break ties, then model IDs.

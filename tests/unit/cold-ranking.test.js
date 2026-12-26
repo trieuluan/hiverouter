@@ -1,0 +1,90 @@
+import { it, expect } from "vitest";
+import { rankModels } from "../../src/sse/services/autoPolicy.js";
+import { requestTask } from "../../src/sse/services/coldRanking.js";
+const pool = ["4-6", "4-7", "4-8", "5", "5-5", "5-6"].map((v) => ({
+  id: "cc/claude-opus-" + v,
+  model: "claude-opus-" + v,
+  provider: "claude",
+  price: v.startsWith("5-") ? 24 : 30,
+}));
+const best = { policy: "best", now: 1 };
+it("ranks numeric generations in the same family without manufacturing feedback", () => {
+  const sorted = rankModels(pool, [], best);
+  expect(sorted.map((m) => m.id)).toEqual(pool.map((m) => m.id).reverse());
+  expect(sorted[0]).toMatchObject({ quality: null, samples: 0, ranking: { position: 6, history: 0 } });
+});
+it("understands custom gateways, different sizes, date snapshots and versions above nine", () => {
+  const list = [
+    "a/foo-v2.9",
+    "a/foo-v2.10",
+    "a/foo-v2.10-20261101",
+    "b/foo-v1.1",
+    "a/bar-7b",
+    "a/bar-70b",
+  ].map((id) => ({ id }));
+  const rows = rankModels(list, [], best);
+  expect(rows.map((m) => m.ranking.position)).toEqual([2, 2, null, null, null, 1]);
+});
+it("uses exact coding benchmark matches only for coding", () => {
+  const benchmarks = { coding: { [pool[0].model]: 0.98 } };
+  expect(rankModels(pool, [], { ...best, benchmarks, task: "coding" })[0].id).toBe(pool[0].id);
+  expect(rankModels(pool, [], { ...best, benchmarks, task: "review" })[0].id).toBe(pool.at(-1).id);
+});
+it("verified feedback can override novelty for one task without overriding locks or limits", () => {
+  const events = Array(12).fill({
+    model: pool[0].id,
+    at: 1,
+    ms: 2000,
+    ok: true,
+    task: "planning",
+    verdict: "pass",
+  });
+  const opts = { ...best, task: "planning" };
+  expect(rankModels(pool, events, opts)[0].id).toBe(pool[0].id);
+  expect(rankModels(pool, events, best)[0].id).toBe(pool.at(-1).id);
+  expect(rankModels(pool, events, { ...opts, sticky: pool[1].id })[0].id).toBe(pool[1].id);
+  expect(rankModels(pool, events, { ...opts, maxPrice: 24, sticky: pool[1].id })[0].price).toBe(24);
+});
+it("classifies the last user turn, including content blocks", () => {
+  for (const [text, task] of [
+    ["Review this code", "review"],
+    ["lên kế hoạch", "planning"],
+    ["viết hàm", "coding"],
+    ["prove", "reasoning"],
+    ["hi", "general"],
+  ]) {
+    expect(
+      requestTask({
+        messages: [
+          { role: "user", content: [{ text }] },
+          { role: "assistant", content: "review" },
+        ],
+      }),
+    ).toBe(task);
+  }
+});
+
+it("does not compare unrelated product lines or treat model size as a version", () => {
+  const models = ["foo3.5-7b", "foo3.12-7b", "foo3.5-70b", "bar-20b", "bar-32b"].map((id) => ({ id }));
+  expect(rankModels(models, [], best).map((m) => m.ranking.position)).toEqual([2, null, null, null, 1]);
+});
+
+it("uses price before id for equal estimates and respects the price ceiling", () => {
+  const models = [
+    { id: "aaa", price: null },
+    { id: "bbb", price: 30 },
+    { id: "zzz", price: 24 },
+  ];
+  expect(rankModels(models, [], best).map((m) => m.id)).toEqual(["zzz", "bbb", "aaa"]);
+  expect(rankModels(models, [], { ...best, maxPrice: 10 }).every((m) => m.reason === "Price limit")).toBe(
+    true,
+  );
+});
+
+it("explains the actual score components under every policy", () => {
+  for (const policy of ["best", "balanced", "fast", "economy", "local", "free"]) {
+    for (const m of rankModels(pool, [], { policy })) {
+      expect(Object.values(m.ranking.points).reduce((s, n) => s + n, 0)).toBe(m.score);
+    }
+  }
+});

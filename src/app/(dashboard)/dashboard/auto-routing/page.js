@@ -2,6 +2,7 @@
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
+import { tasks } from "@/sse/services/coldRanking";
 import { policies, allowsComboFallback } from "@/sse/services/autoPolicy";
 
 // Both translations/variants participate in layout. Only the active one is visible.
@@ -60,7 +61,7 @@ export default function AutoRouting() {
   }, []);
   const vi = (deck?.language || locale).startsWith("vi");
   const t = (en, vn) => (vi ? vn : en);
-  const [request, setRequest] = useState({ policy: "balanced" });
+  const [request, setRequest] = useState({ policy: "balanced", task: "general" });
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(null);
@@ -69,15 +70,16 @@ export default function AutoRouting() {
   const viewport = useRef(null);
   const scrollTop = useRef(0);
 
-  function refresh(next = policy) {
+  const task = loading || !data ? request.task : data.task;
+  function refresh(next = policy, nextTask = task) {
     setError("");
     setLoading(true);
-    setRequest({ policy: next });
+    setRequest({ policy: next, task: nextTask });
   }
 
   useEffect(() => {
     const ctl = new AbortController();
-    fetch("/api/routing?model=auto/" + request.policy, { signal: ctl.signal })
+    fetch("/api/routing?model=auto/" + request.policy + "&task=" + request.task, { signal: ctl.signal })
       .then((r) => {
         if (!r.ok) throw Error();
         return r.json();
@@ -180,6 +182,69 @@ export default function AutoRouting() {
           "Context limit": "Giới hạn ngữ cảnh",
         }[value] || value
       : value;
+  function explanation(m) {
+    const r = m.ranking;
+    if (!r || m.reason) return null;
+    const signals = [
+      r.pinned && t("Session pinned", "Giữ model của phiên"),
+      r.history > 0 && t("Task history", "Lịch sử tác vụ") + " " + Math.round(r.history * 100) + "%",
+      r.benchmark != null && "Aider Polyglot " + (100 * r.benchmark).toFixed(1) + "%",
+      r.position &&
+        (r.position === r.count
+          ? t("Newest in family", "Mới nhất cùng dòng")
+          : r.count - r.position + " " + t("newer versions", "phiên bản mới hơn")),
+      r.tools && t("Tool support", "Có công cụ"),
+      r.reasoning && t("Reasoning", "Suy luận"),
+      r.points.reliability < 0 && t("Recent errors", "Gần đây có lỗi"),
+      m.samples > 0 && latency(m),
+      data.policy !== "best" && (m.price == null ? t("Price unknown", "Chưa rõ giá") : price(m.price)),
+    ].filter(Boolean);
+    return (
+      <details className={"mt-1 font-sans font-normal break-normal " + muted}>
+        <summary className="cursor-pointer hover:text-primary">
+          {signals.slice(0, 2).join(" · ") || t("Neutral estimate", "Ước tính trung lập")} ·{" "}
+          {t("Why?", "Vì sao?")}
+        </summary>
+        <div className="mt-2 leading-5 max-w-sm">
+          <p>{signals.slice(2).join(" · ")}</p>
+          {r.task === "coding" && r.benchmark == null && (
+            <p>{t("No matching coding benchmark", "Chưa có benchmark code khớp model")}</p>
+          )}
+          <dl className="grid grid-cols-[1fr_auto] gap-x-4 my-2 tabular-nums">
+            {Object.entries({
+              quality: t("Quality vs. baseline", "Chất lượng so với mức gốc"),
+              speed: m.samples ? t("Latency", "Độ trễ") : t("Default latency", "Độ trễ mặc định"),
+              price: t("Price", "Giá"),
+              reliability: t("Errors", "Lỗi"),
+              session: t("Session", "Phiên"),
+            }).map(
+              ([key, label]) =>
+                r.points[key] !== 0 && (
+                  <div className="contents" key={key}>
+                    <dt>{label}</dt>
+                    <dd>
+                      {r.points[key] > 0 ? "+" : ""}
+                      {r.points[key].toFixed(3)}
+                    </dd>
+                  </div>
+                ),
+            )}
+          </dl>
+          <p>
+            {t("Initial estimate", "Ước tính ban đầu")} {Math.round(r.prior * 100)}% ·{" "}
+            {t("Verified history weight", "Trọng số lịch sử đã xác minh")} {Math.round(r.history * 100)}%
+          </p>
+          <p>
+            {t("Ranking score", "Điểm xếp hạng")} {r.score.toFixed(3)} ·{" "}
+            {data.policy === "best"
+              ? t("Lower price breaks ties", "Ưu tiên giá thấp khi bằng điểm")
+              : t("Price included", "Đã tính chi phí")}
+          </p>
+          <p>{t("Equal scores and prices use model ID.", "Nếu bằng điểm và giá, xếp theo mã model.")}</p>
+        </div>
+      </details>
+    );
+  }
   const quality = (m) => (m.quality == null ? "—" : Math.round(m.quality * 100) + "%");
   const latency = (m) => (m.ms == null ? "—" : m.ms + " ms");
   return (
@@ -276,29 +341,50 @@ export default function AutoRouting() {
               </button>
             )}
           </div>
-          <div
-            role="group"
-            aria-label={t("Preview policy", "Chính sách xem trước")}
-            className="grid grid-cols-3 sm:flex sm:flex-wrap gap-1 rounded-lg bg-surface border border-border p-1 w-full sm:w-fit"
-          >
-            {policies.map((p, i) => (
-              <button
-                key={p}
-                aria-pressed={p === policy}
+          <div className="flex flex-wrap gap-2 items-center justify-between">
+            <div
+              role="group"
+              aria-label={t("Preview policy", "Chính sách xem trước")}
+              className="grid grid-cols-3 sm:flex sm:flex-wrap gap-1 rounded-lg bg-surface border border-border p-1 w-full sm:w-fit"
+            >
+              {policies.map((p, i) => (
+                <button
+                  key={p}
+                  aria-pressed={p === policy}
+                  disabled={busy}
+                  className={
+                    "px-3 py-2 rounded-md text-xs font-medium " +
+                    (p === policy
+                      ? "bg-primary/15 text-primary ring-1 ring-primary/50"
+                      : "text-text-muted hover:bg-primary/10")
+                  }
+                  onClick={() => {
+                    if (p !== policy) refresh(p);
+                  }}
+                >
+                  {labels[i]}
+                </button>
+              ))}
+            </div>
+            <label className={muted + " flex gap-2 items-center"}>
+              {t("Preview task", "Tác vụ xem trước")}
+              <select
+                className={button + " bg-surface text-text"}
+                value={task}
                 disabled={busy}
-                className={
-                  "px-3 py-2 rounded-md text-xs font-medium " +
-                  (p === policy
-                    ? "bg-primary/15 text-primary ring-1 ring-primary/50"
-                    : "text-text-muted hover:bg-primary/10")
-                }
-                onClick={() => {
-                  if (p !== policy) refresh(p);
-                }}
+                onChange={(e) => refresh(policy, e.target.value)}
               >
-                {labels[i]}
-              </button>
-            ))}
+                {tasks.map((item, i) => (
+                  <option key={item} value={item}>
+                    {
+                      (vi
+                        ? ["Tổng quát", "Viết code", "Lập kế hoạch", "Review code", "Suy luận"]
+                        : ["General", "Coding", "Planning", "Code review", "Reasoning"])[i]
+                    }
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
           <div aria-busy={loading} className={card + " p-4 space-y-2"}>
             <div className="flex items-center justify-between gap-2">
@@ -459,6 +545,7 @@ export default function AutoRouting() {
                       <td className="pl-3">{query ? "·" : i + 1}</td>
                       <td className="p-3 break-all font-mono">
                         {m.id}
+                        {explanation(m)}
                         <div className={"md:hidden " + muted}>
                           {latency(m)} · {quality(m)} · {price(m.price)}
                         </div>

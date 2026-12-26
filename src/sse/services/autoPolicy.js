@@ -1,3 +1,4 @@
+import { coldPriors } from "./coldRanking.js";
 export const policies = ["balanced", "fast", "economy", "best", "free", "local"];
 export function autoPolicy(id) {
   if (id === "auto") return "balanced";
@@ -6,13 +7,14 @@ export function autoPolicy(id) {
     : null;
 }
 
-// Shrink sparse histories towards the same prior. Only verified task outcomes
+// Shrink sparse histories towards a task-specific prior. Only verified task outcomes
 // influence quality. Timing and transport failures are useful without a client.
 export function rankModels(
   pool,
   events,
-  { policy, needs = [], minContext = 0, maxPrice, now = Date.now(), sticky },
+  { policy, needs = [], minContext = 0, maxPrice, now = Date.now(), sticky, task = "general", benchmarks },
 ) {
+  const priors = coldPriors(pool, task, benchmarks);
   const stats = new Map();
   for (const e of events) {
     const weight = 2 ** (-Math.max(0, now - e.at) / 86400000);
@@ -21,7 +23,7 @@ export function rankModels(
     s.w += weight;
     s.latency += weight * e.ms;
     if (!e.ok) s.errors += weight;
-    if (e.verdict === "pass" || e.verdict === "fail") {
+    if ((e.task || "general") === task && (e.verdict === "pass" || e.verdict === "fail")) {
       s.judged += weight;
       if (e.verdict === "pass") s.pass += weight;
     }
@@ -29,10 +31,11 @@ export function rankModels(
     stats.set(e.model, s);
   }
   return pool
-    .map((m) => {
+    .map((m, index) => {
+      const cold = priors[index];
       const s = stats.get(m.id);
       const price = m.price;
-      const quality = s?.judged ? (s.pass + 2) / (s.judged + 4) : null;
+      const quality = s?.judged ? (s.pass + 4 * cold.prior) / (s.judged + 4) : null;
       const latency = ((s?.latency || 0) + 6000) / ((s?.w || 0) + 3);
       const errors = (s?.errors || 0) / ((s?.w || 0) + 2);
       const missing = needs.find((k) => !m.capabilities?.[k]);
@@ -50,15 +53,39 @@ export function rankModels(
                   ? "Quota cooldown"
                   : null;
       const cost = price == null ? 1 : price / (price + 10);
-      const score =
-        (sticky === m.id ? 100 : 0) -
-        errors * 5 -
-        (latency / (latency + 2000)) * (policy === "fast" ? 4 : 1) -
-        cost * (policy === "economy" ? 4 : policy === "best" ? 0 : 0.5) +
-        ((quality ?? 0.5) - 0.5) * (policy === "best" ? 5 : 1);
-      return { ...m, reason, score, quality, samples: s?.n || 0, ms: s ? Math.round(s.latency / s.w) : null };
+      const points = {
+        session: sticky === m.id ? 100 : 0,
+        reliability: -errors * 5,
+        speed: -(latency / (latency + 2000)) * (policy === "fast" ? 4 : 1),
+        price: -cost * (policy === "economy" ? 4 : policy === "best" ? 0 : 0.5),
+        quality: ((quality ?? cold.prior) - 0.5) * (policy === "best" ? 5 : 1),
+      };
+      const score = Object.values(points).reduce((sum, n) => sum + n, 0);
+      const ranking = {
+        ...cold,
+        task,
+        pinned: sticky === m.id,
+        history: (s?.judged || 0) / ((s?.judged || 0) + 4),
+        points,
+        score,
+      };
+      return {
+        ...m,
+        reason,
+        score,
+        ranking,
+        quality,
+        samples: s?.n || 0,
+        ms: s ? Math.round(s.latency / s.w) : null,
+      };
     })
-    .sort((a, b) => Number(!!a.reason) - Number(!!b.reason) || b.score - a.score || a.id.localeCompare(b.id));
+    .sort(
+      (a, b) =>
+        Number(!!a.reason) - Number(!!b.reason) ||
+        b.score - a.score ||
+        (a.price ?? Infinity) - (b.price ?? Infinity) ||
+        a.id.localeCompare(b.id),
+    );
 }
 
 // A request-scoped backup keeps two roles on the same policy independent.

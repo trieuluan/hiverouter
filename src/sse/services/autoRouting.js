@@ -1,3 +1,7 @@
+import { requestTask } from "./coldRanking.js";
+import { readFile } from "node:fs/promises";
+import { DATA_DIR } from "@/lib/dataDir.js";
+
 import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "open-sse/services/emptyFailover.js";
 import { isModelLockActive } from "open-sse/services/accountFallback.js";
 import { randomUUID } from "node:crypto";
@@ -10,12 +14,18 @@ import { enforceKeyAccessResolved, extractClientApiKey } from "./keyAccess.js";
 import { rankModels, autoPolicy, allowsComboFallback } from "./autoPolicy.js";
 import { isFreeModel } from "open-sse/providers/pricing.js";
 
+const initialized = new WeakSet();
 export async function store() {
   const db = await getAdapter();
+  if (initialized.has(db)) return db;
   db.run(`CREATE TABLE IF NOT EXISTS auto_attempts (
     id TEXT PRIMARY KEY, client TEXT NOT NULL, model TEXT NOT NULL, at INTEGER NOT NULL,
     ms INTEGER NOT NULL, status INTEGER NOT NULL, ok INTEGER NOT NULL,
     event TEXT, revision INTEGER, verdict TEXT, UNIQUE(client,event))`);
+  if (!db.all("PRAGMA table_info(auto_attempts)").some((column) => column.name === "task")) {
+    db.run("ALTER TABLE auto_attempts ADD COLUMN task TEXT NOT NULL DEFAULT 'general'");
+  }
+  initialized.add(db);
   return db;
 }
 export async function clientId(request) {
@@ -28,7 +38,7 @@ export async function clientId(request) {
 export async function candidates(options, access, client) {
   const db = await store();
   const events = db.all(
-    "SELECT model,at,ms,status,ok,verdict FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
+    "SELECT model,at,ms,status,ok,verdict,task FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
     [client],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
@@ -68,7 +78,15 @@ export async function candidates(options, access, client) {
       context: m.context_length || m.capabilities?.contextWindow,
     });
   }
-  return rankModels(pool, events, options);
+  let benchmarks;
+  if (options.task === "coding") {
+    try {
+      benchmarks = JSON.parse(await readFile(DATA_DIR + "/auto-aider.json", "utf8"));
+    } catch {
+      /* Offline or no local benchmark snapshot. */
+    }
+  }
+  return rankModels(pool, events, { ...options, benchmarks });
 }
 
 const pins = new Map();
@@ -96,10 +114,12 @@ export async function dispatchAuto({
   const budget =
     Math.ceil(size / 4) +
     Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
+  const task = requestTask(body);
   const ranked = await candidates(
     {
       policy,
       needs,
+      task,
       sticky: pin?.id ?? null,
       minContext: contextMarker ? 1000000 : budget,
       maxPrice: settings.autoMaxPrice,
@@ -156,7 +176,7 @@ export async function dispatchAuto({
     const retry = [429, 502, 503, 504].includes(status);
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
-        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok) VALUES (?,?,?,?,?,?,?)", [
+        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task) VALUES (?,?,?,?,?,?,?,?)", [
           id,
           client,
           m.id,
@@ -164,6 +184,7 @@ export async function dispatchAuto({
           ms,
           status,
           Number(response.ok),
+          task,
         ]);
         db.run(
           "DELETE FROM auto_attempts WHERE rowid <= (SELECT rowid FROM auto_attempts ORDER BY rowid DESC LIMIT 1 OFFSET 10000)",

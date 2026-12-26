@@ -315,6 +315,8 @@ export function startModelCatalogSync() {
 
   const schedule = (delay) => {
     timer = setTimeout(async () => {
+      // Public snapshot only. Never send local model IDs, prompts or results.
+      void import("./autoBenchmarks.js").then(({ syncBenchmarks }) => syncBenchmarks()).catch(() => {});
       const result = await syncModelCatalog();
       schedule(result ? SYNC_INTERVAL_MS : RETRY_DELAY_MS);
     }, delay);

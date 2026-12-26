@@ -26,7 +26,7 @@ vi.mock("../../src/sse/services/keyAccess.js", () => ({
 vi.mock("../../src/sse/services/model.js", () => ({
   getModelInfo: async (id) => ({ provider: id.split("/")[0], model: id.split("/")[1] }),
 }));
-import { dispatchAuto, candidates } from "../../src/sse/services/autoRouting.js";
+import { dispatchAuto, candidates, store } from "../../src/sse/services/autoRouting.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
   ctx.local = false;
@@ -131,4 +131,12 @@ it("expires idle preferences even on tool continuations", async () => {
   } finally {
     now.mockRestore();
   }
+});
+
+it("upgrades old Auto attempts and preserves existing verified outcomes",async()=>{
+  ctx.db.run("CREATE TABLE auto_attempts (id TEXT PRIMARY KEY, verdict TEXT)");
+  ctx.db.run("INSERT INTO auto_attempts VALUES ('old','pass')");
+  await store();
+  await store();
+  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({id:"old",verdict:"pass",task:"general"});
 });
