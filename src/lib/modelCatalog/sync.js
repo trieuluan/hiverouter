@@ -106,7 +106,10 @@ export function build(catalog, entries) {
   // snapshot only covers the built-in registry, so an upstream provider it does
   // not mention keeps its own name.
   const localIds = new Map();
-  for (const { provider } of entries) {
+  const registered = new Map();
+  for (const { provider, model } of entries) {
+    if (!registered.has(provider)) registered.set(provider, new Set());
+    registered.get(provider).add(model);
     const upstreamId = PROVIDER_ALIASES[provider] || provider;
     let locals = localIds.get(upstreamId);
     if (!locals) localIds.set(upstreamId, (locals = []));
@@ -116,8 +119,7 @@ export function build(catalog, entries) {
   // Index once: the raw upstream record per provider+model for limits, and the
   // modalities each gateway declares for it.
   const byProvider = {};
-  const providers = {};
-  const registryIds = new Set(entries.map(({ provider }) => provider));
+  const providers = Object.create(null);
   // Modalities are recorded per gateway upstream and gateways disagree about the
   // same weights — some do not proxy images at all — so the key is provider +
   // model. Keying by model id alone let short ids collide across vendors: "auto",
@@ -129,20 +131,28 @@ export function build(catalog, entries) {
   const prices = {};
   for (const [providerId, provider] of Object.entries(catalog)) {
     const locals = localIds.get(providerId) || [providerId];
+    const limitProviders = new Set([providerId, ...locals]);
     const modelsById = {};
     const seen = new Set();
     for (const [modelId, model] of Object.entries(provider?.models || {})) {
       const id = baseId(modelId);
       modelsById[id] = model;
-      // A custom gateway can use this catalog ID as its public prefix even
-      // though it has no built-in registry entry to compute a delta against.
-      if (!registryIds.has(providerId)) {
-        const { context, output } = model?.limit || {};
-        const limits = {
-          ...(Number.isFinite(context) && context > 0 ? { contextWindow: context } : {}),
-          ...(Number.isFinite(output) && output > 0 ? { maxOutput: output } : {}),
-        };
-        if (Object.keys(limits).length) (providers[providerId] ||= {})[modelId] = limits;
+      // A known provider may discover new models outside the static registry.
+      // Preserve the full vendor path: two publishers can share a short ID.
+      const { context, output } = model?.limit || {};
+      const limits = {};
+      if (Number.isFinite(context) && context > 0) limits.contextWindow = context;
+      if (Number.isFinite(output) && output > 0) limits.maxOutput = output;
+      if (Object.keys(limits).length) {
+        for (const local of limitProviders) {
+          const known = registered.get(local);
+          if (known?.has(modelId)) continue;
+          const table = providers[local] ||= Object.create(null);
+          table[modelId] = limits;
+          if (!modelId.includes("/") && !modelId.includes(":") && !known?.has(id)) {
+            table[id] ??= limits;
+          }
+        }
       }
       // One entry per provider+model: several upstream ids can normalize to the
       // same model (claude-opus-4-thinking:1024, :8192, :32768 …) and must not
@@ -176,7 +186,7 @@ export function build(catalog, entries) {
   for (const { provider, model, contextLength, current } of entries) {
     const alias = PROVIDER_ALIASES[provider];
     const upstream = catalog[provider] ? provider : (alias && catalog[alias] ? alias : null);
-    const entry = upstream && byProvider[upstream]?.[baseId(model)];
+    const entry = upstream && (catalog[upstream].models?.[model] || byProvider[upstream]?.[baseId(model)]);
     if (!entry) continue;
 
     const delta = {};
@@ -190,21 +200,6 @@ export function build(catalog, entries) {
       delta.maxOutput = output;
     }
     if (Object.keys(delta).length) (providers[provider] || (providers[provider] = {}))[model] = delta;
-  }
-
-  // MiniMax can advertise models before the registry lists them. Their limits
-  // must come from MiniMax itself: another provider publishing the same id
-  // must not lend its numbers.
-  const registeredMiniMax = new Set(
-    entries.filter(({ provider }) => provider === "minimax").map(({ model }) => baseId(model)),
-  );
-  for (const [id, entry] of Object.entries(byProvider.minimax || {})) {
-    if (registeredMiniMax.has(id)) continue;
-    const { context, output } = entry?.limit || {};
-    const limits = {};
-    if (Number.isFinite(context) && context > 0) limits.contextWindow = context;
-    if (Number.isFinite(output) && output > 0) limits.maxOutput = output;
-    if (Object.keys(limits).length) (providers.minimax || (providers.minimax = {}))[id] = limits;
   }
 
   return { models, providers, prices };

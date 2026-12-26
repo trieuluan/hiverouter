@@ -13,9 +13,9 @@ export const CATALOG_FILE = path.join(DATA_DIR, "model-catalog.json");
 // Trimmed upstream catalog, read by the add-models skill (not by the router).
 export const CATALOG_RAW_FILE = path.join(DATA_DIR, "model-catalog-raw.json");
 
-// Older versions are rebuilt even when the upstream ETag is unchanged; v3 also
-// carries the per-provider list prices read by pricingRepo.
-export const CATALOG_VERSION = 3;
+// Older versions are rebuilt even when the upstream ETag is unchanged; v4 adds
+// limits for discovered models on registered providers.
+export const CATALOG_VERSION = 4;
 
 const EMPTY = { models: {}, providers: {}, prices: {} };
 const STAT_TTL_MS = 5000;

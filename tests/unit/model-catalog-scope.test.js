@@ -46,6 +46,18 @@ afterAll(() => {
 });
 
 describe("model catalog", () => {
+  it("keeps dynamic limits scoped to full model IDs on a registered gateway", () => {
+    const { providers } = build({ edge: { models: {
+      "a/new": { limit: { context: 4194304 } },
+      "b/new": { limit: { context: 65536 } },
+      fixed: { limit: { context: 8192 } },
+    } } }, [{ provider: "edge", model: "fixed", contextLength: 123456, current: {} }]);
+    expect(providers.edge).toEqual({
+      "a/new": { contextWindow: 4194304 },
+      "b/new": { contextWindow: 65536 },
+    });
+  });
+
   it("uses only MiniMax's limits for dynamic MiniMax IDs", () => {
     const { providers } = build({
       minimax: { models: { "MiniMax-New": { limit: { context: 1000000, output: 524288 } } } },
@@ -189,7 +201,7 @@ describe("catalog schema", () => {
     }
     expect(sent[0]["if-none-match"]).toBeUndefined();
     const written = JSON.parse(fs.readFileSync(catalogFile, "utf8"));
-    expect(written.v).toBe(3);
+    expect(written.v).toBe(4);
     expect(written.models["glm:glm-4.6v"]).toEqual({ vision: true });
   });
 

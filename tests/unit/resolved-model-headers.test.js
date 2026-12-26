@@ -8,6 +8,12 @@ describe("resolvedModelHeaders", () => {
     expect(headers["x-9router-context-window"]).toBe("1000000");
   });
 
+  it("omits a guessed window when no model or provider limit exists", () => {
+    expect(resolvedModelHeaders("edge", "vendor/opaque-xyz")).toEqual({
+      "x-9router-model": "edge/vendor/opaque-xyz",
+    });
+  });
+
   it("returns empty object when model is missing", () => {
     expect(resolvedModelHeaders("deepseek", "")).toEqual({});
     expect(resolvedModelHeaders("deepseek", null)).toEqual({});

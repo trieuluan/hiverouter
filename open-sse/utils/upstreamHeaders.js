@@ -1,4 +1,4 @@
-import { getCapabilitiesForModel } from "../providers/capabilities.js";
+import { getReportedContextWindow } from "../providers/capabilities.js";
 
 const FORWARDED = new Set(["retry-after", "x-should-retry"]);
 const FORWARDED_PREFIX = "anthropic-ratelimit-";
@@ -18,9 +18,9 @@ export function resolvedModelHeaders(provider, model) {
   const headers = {
     "x-9router-model": provider ? `${provider}/${model}` : model,
   };
-  const caps = getCapabilitiesForModel(provider, model);
-  if (Number.isFinite(caps?.contextWindow) && caps.contextWindow > 0) {
-    headers["x-9router-context-window"] = String(caps.contextWindow);
+  const contextWindow = getReportedContextWindow(provider, model);
+  if (Number.isFinite(contextWindow) && contextWindow > 0) {
+    headers["x-9router-context-window"] = String(contextWindow);
   }
   return headers;
 }
