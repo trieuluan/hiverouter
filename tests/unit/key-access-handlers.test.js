@@ -15,18 +15,21 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("@/lib/localDb", () => ({
-  getSettings: async () => ({ requireApiKey: false, comboStrategy: "fallback" }),
+  getPricingForModel: async () => null,
+  getSettings: async () => ({ autoRouting: fx.auto === true, requireApiKey: false, comboStrategy: "fallback" }),
   getModelAliases: async () => ({}),
   getComboByName: async (name) => fx.combos.find((c) => c.name === name) || null,
   getProviderNodes: async () => [],
   getCombos: async () => fx.combos,
-  getProviderConnections: async () => [],
+  getProviderConnections: async () => fx.auto
+    ? [{ id:"conn", provider:"openai", isActive:true, providerSpecificData:{enabledModels:["model-a","model-b"]} }] : [],
   getProviderConnectionById: async () => null,
   getCustomModels: async () => [],
 }));
 vi.mock("@/lib/disabledModelsDb", () => ({ getDisabledModels: async () => ({}) }));
 vi.mock("@/lib/db/repos/combosRepo.js", () => ({ getCombos: async () => fx.combos }));
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({ getApiKeyByKey: async (k) => fx.keys[k] || null }));
+vi.mock("@/lib/db/driver.js",()=>({ getAdapter:async()=>({ run:vi.fn(),all:()=>[] }) }));
 vi.mock("@/lib/usageDb.js", () => ({ saveRequestUsage: vi.fn() }));
 vi.mock("@/sse/services/auth.js", () => ({
   getProviderCredentials: mocks.getProviderCredentials,
@@ -74,6 +77,7 @@ const post = (path, body, k, extra = {}) => new Request(`http://localhost${path}
 
 beforeEach(() => {
   vi.clearAllMocks();
+  fx.auto=false;
   fx.keys = {
     "sk-open": { id: "o", name: "open", isActive: true, access: { restricted: false, allow: [] } },
     "sk-combo": { id: "c", name: "combo", isActive: true, access: { restricted: true, allow: ["Main"] } },
@@ -104,6 +108,25 @@ const chat = (model, k) => handleChat(post("/v1/chat/completions", { model, stre
 describe("chat (/v1/chat/completions, /v1/messages, /v1/responses all use handleChat)", () => {
   beforeEach(() => mocks.getProviderCredentials.mockResolvedValue({ connectionId: "conn", connectionName: "mock" }));
 
+  it("disabled Auto policies never reach provider credentials", async () => {
+    expect((await chat("auto/fast", "sk-combo")).status).toBe(403);
+    fx.keys["sk-combo"].access.allow.push("auto/fast");
+    expect((await chat("auto/fast", "sk-combo")).status).toBe(404);
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+  });
+  it("Auto requires both policy access and permission on the resolved target",async()=>{
+    fx.auto=true;
+    fx.keys["sk-combo"].access.allow.push("auto/fast");
+    expect((await chat("auto/fast","sk-b")).status).toBe(403);
+    expect((await chat("auto/fast","sk-combo")).status).toBe(503);
+    expect(mocks.getProviderCredentials).not.toHaveBeenCalled();
+    fx.keys["sk-b"].access.allow.push("auto/fast");
+    const result=await chat("auto/fast","sk-b");
+    expect(result.status).toBe(200);
+    expect(await result.text()).toContain("from-model-b");
+    expect(result.headers.get("x-hiverouter-request-id")).toBeTruthy();
+    expect(mocks.handleChatCore).toHaveBeenCalledTimes(1);
+  });
   it("unrestricted key reaches the provider for the combo and models", async () => {
     for (const m of ["Main", "openai/model-b"]) {
       expect((await chat(m, "sk-open")).status).toBe(200);

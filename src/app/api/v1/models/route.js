@@ -1,3 +1,4 @@
+import { policies } from "@/sse/services/autoPolicy.js";
 import { codexCatalog } from "@/lib/codexCatalog";
 import { mergeCatalogs } from "@/shared/utils/mergeCodexCatalogs";
 import { PROVIDER_MODELS, PROVIDER_ID_TO_ALIAS, getModelKind } from "@/shared/constants/models";
@@ -405,6 +406,7 @@ export async function buildModelsList(kindFilter, options = {}) {
   try {
     disabledByAlias = await getDisabledModels();
   } catch (e) {
+    if (options.autoOnly) throw e;
     console.log("Could not fetch disabled models");
   }
   const isDisabled = (alias, modelId) => Array.isArray(disabledByAlias[alias]) && disabledByAlias[alias].includes(modelId);
@@ -495,7 +497,9 @@ export async function buildModelsList(kindFilter, options = {}) {
   } else {
     for (const [providerId, conn] of activeConnectionByProvider.entries()) {
       if (!providerMatchesKinds(providerId, kindFilter)) continue;
+      if (options.autoOnly && conn.id === "noauth") continue;
 
+      if (options.localOnly && providerId !== "ollama-local") continue;
       const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
       const outputAlias = (
         conn?.providerSpecificData?.prefix
@@ -640,6 +644,7 @@ export async function buildModelsList(kindFilter, options = {}) {
         if (isDisabled(outputAlias, modelId) || isDisabled(staticAlias, modelId) || isDisabled(providerId, modelId)) continue;
 
         const model = {
+          ...(options.autoOnly ? { autoCandidate: true, autoProvider:providerId } : {}),
           id: `${outputAlias}/${modelId}`,
           object: "model",
           owned_by: outputAlias,
@@ -711,6 +716,7 @@ export async function buildModelsList(kindFilter, options = {}) {
   const dedupedModels = [];
   const seenModelIds = new Set();
   for (const model of models) {
+    if (options.autoOnly && !model?.autoCandidate) continue;
     if (!model?.id || seenModelIds.has(model.id)) continue;
     seenModelIds.add(model.id);
     dedupedModels.push(model);
@@ -740,10 +746,20 @@ export async function GET(request) {
   try {
     // Detect cross-instance recursive /models fetch (another 9router fetching our /models)
     const skipDynamicFetch = request?.headers?.get(INTERNAL_MODELS_FETCH_HEADER) === "1";
-    const data = await filterModelsListForKey(
-      await getKeyAccessContext(request),
-      await buildModelsList([LLM_KIND], { skipDynamicFetch })
-    );
+    const models = await buildModelsList([LLM_KIND], { skipDynamicFetch });
+    if (!skipDynamicFetch) {
+      const { getSettings } = await import("@/lib/localDb");
+      if ((await getSettings()).autoRouting === true) {
+        const aliases = await getModelAliases();
+        for (const policy of policies) {
+          const id = "auto/" + policy;
+          if (!Object.hasOwn(aliases, id) && !models.some(m => m.id === id)) {
+            models.push({ id, owned_by:"hiverouter-auto", object:"model" });
+          }
+        }
+      }
+    }
+    const data=await filterModelsListForKey(await getKeyAccessContext(request),models);
     return Response.json({ object: "list", data }, {
       headers: { "Access-Control-Allow-Origin": "*" },
     });

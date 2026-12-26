@@ -28,3 +28,19 @@ describe("openaiToOllamaRequest - tool_calls arguments parsing", () => {
     expect(out.messages[0].tool_calls[0].function.arguments).toEqual({ a: 1 });
   });
 });
+
+describe("openaiToOllamaRequest structured output", () => {
+  const translate = response_format =>
+    openaiToOllamaRequest("m", { messages: [], response_format }, false).format;
+
+  it("preserves a JSON schema without the OpenAI wrapper", () => {
+    const schema = { type: "object", properties: { edits: { type: "array" } } };
+    expect(translate({ type: "json_schema", json_schema: { name: "batch", schema } })).toEqual(schema);
+  });
+
+  it("keeps JSON mode separate from normal text and malformed schemas", () => {
+    expect(translate({ type: "json_object" })).toBe("json");
+    expect(translate({ type: "text" })).toBeUndefined();
+    expect(translate({ type: "json_schema", json_schema: { schema: [] } })).toBeUndefined();
+  });
+});

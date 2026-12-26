@@ -1,0 +1,174 @@
+import { peekStreamForContent, reconstructStream, isNoRetryFinish } from "open-sse/services/emptyFailover.js";
+import { isModelLockActive } from "open-sse/services/accountFallback.js";
+import { randomUUID } from "node:crypto";
+import { buildModelsList } from "@/app/api/v1/models/route.js";
+import { getProviderConnections, getPricingForModel } from "@/lib/localDb";
+import { getAdapter } from "@/lib/db/driver.js";
+import { getApiKeyByKey } from "@/lib/db/repos/apiKeysRepo.js";
+import { getModelInfo } from "./model.js";
+import { enforceKeyAccessResolved, extractClientApiKey } from "./keyAccess.js";
+import { rankModels, autoPolicy } from "./autoPolicy.js";
+import { isFreeModel } from "open-sse/providers/pricing.js";
+
+export async function store() {
+  const db = await getAdapter();
+  db.run(`CREATE TABLE IF NOT EXISTS auto_attempts (
+    id TEXT PRIMARY KEY, client TEXT NOT NULL, model TEXT NOT NULL, at INTEGER NOT NULL,
+    ms INTEGER NOT NULL, status INTEGER NOT NULL, ok INTEGER NOT NULL,
+    event TEXT, revision INTEGER, verdict TEXT, UNIQUE(client,event))`);
+  return db;
+}
+export async function clientId(request) {
+  const key = extractClientApiKey(request);
+  if (!key) return "";
+  const record = await getApiKeyByKey(key);
+  return record?.isActive === false ? "" : record?.id || "";
+}
+
+export async function candidates(options, access, client) {
+  const db = await store();
+  const events = db.all(
+    "SELECT model,at,ms,status,ok,verdict FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
+    [client],
+  );
+  const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
+  const models = await buildModelsList(["llm"], {
+    skipDynamicFetch: options.policy === "local",
+    autoOnly: true,
+    localOnly: options.policy === "local",
+  });
+  const pool = [];
+  for (const m of models) {
+    if (m.owned_by === "combo" || !m.id.includes("/") || autoPolicy(m.id)) continue;
+    const info = m.autoProvider
+      ? { provider: m.autoProvider, model: m.id.slice(m.id.indexOf("/") + 1) }
+      : await getModelInfo(m.id);
+    const { provider, model } = info;
+    const accounts = connections.filter((c) => c.provider === provider);
+    if (!accounts.length || !model || model !== m.id.slice(m.id.indexOf("/") + 1)) continue;
+    if (accounts.every((c) => isModelLockActive(c, model))) continue;
+    if (await enforceKeyAccessResolved(access, m.id, provider, model)) continue;
+    const rates = await getPricingForModel(provider, model);
+    const price =
+      Number.isFinite(rates?.input) && Number.isFinite(rates.output) ? rates.input + rates.output : null;
+    const local =
+      provider === "ollama-local" &&
+      !model.toLowerCase().includes("cloud") &&
+      accounts.every(
+        (c) => !c.providerSpecificData?.baseUrl && !c.providerSpecificData?.connectionProxyEnabled,
+      );
+    pool.push({
+      id: m.id,
+      provider,
+      model,
+      price,
+      local,
+      free: price === 0 && isFreeModel(model),
+      capabilities: m.capabilities,
+      context: m.context_length || m.capabilities?.contextWindow,
+    });
+  }
+  return rankModels(pool, events, options);
+}
+
+const pins = new Map();
+export async function dispatchAuto({
+  request,
+  body,
+  access,
+  policy,
+  required,
+  sessionId,
+  send,
+  settings,
+  contextMarker,
+}) {
+  const client = await clientId(request);
+  const pinKey = sessionId && JSON.stringify([client, sessionId, policy]);
+  const saved = pins.get(pinKey);
+  const pin = saved?.expires > Date.now() ? saved : null;
+  if (saved && !pin) pins.delete(pinKey);
+  const needs = [...required];
+  if (body.tools?.length) needs.push("tools");
+  // Lower bound only. Do not presume an unknown window can accept a long input.
+  const size = JSON.stringify([body.messages, body.input, body.tools, body.system]).length;
+  const budget =
+    Math.ceil(size / 4) +
+    Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
+  const ranked = await candidates(
+    {
+      policy,
+      needs,
+      sticky: pin?.id ?? null,
+      minContext: contextMarker ? 1000000 : budget,
+      maxPrice: settings.autoMaxPrice,
+    },
+    access,
+    client,
+  );
+  const db = await store();
+  const fail = () =>
+    Response.json(
+      { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
+      { status: 503 },
+    );
+  if (!ranked.length || ranked[0].reason) return fail();
+  const toolChain = JSON.stringify(body.messages || body.input || []).match(
+    /"tool_call_id"|"tool_result"|"function_call_output"/,
+  );
+  if (toolChain && pin && ranked[0].id !== pin.id) return fail();
+  const attempts = ranked.filter((m) => !m.reason).slice(0, toolChain ? 1 : 3);
+  for (const [index, m] of attempts.entries()) {
+    const id = randomUUID(),
+      start = Date.now();
+    let response = await send(m);
+    if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
+      const peek = await peekStreamForContent(response.body);
+      if (peek.outcome === "empty" && !isNoRetryFinish(peek.finishReason)) {
+        response = Response.json(
+          { error: { code: "empty_stream", message: "Upstream returned no content" } },
+          { status: 502 },
+        );
+      } else {
+        response = new Response(reconstructStream(peek.head, peek.reader, peek.pendingRead), {
+          status: response.status,
+          headers: response.headers,
+        });
+      }
+    }
+    const status = response.status;
+    const ms = Date.now() - start;
+    const retry = [429, 502, 503, 504].includes(status);
+    if (!request.signal?.aborted && settings.autoLearning !== false) {
+      try {
+        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok) VALUES (?,?,?,?,?,?,?)", [
+          id,
+          client,
+          m.id,
+          start,
+          ms,
+          status,
+          Number(response.ok),
+        ]);
+        db.run(
+          "DELETE FROM auto_attempts WHERE rowid <= (SELECT rowid FROM auto_attempts ORDER BY rowid DESC LIMIT 1 OFFSET 10000)",
+        );
+      } catch (e) {
+        console.warn("Auto telemetry unavailable", e.message);
+      }
+    }
+    if (retry && !request.signal?.aborted && !toolChain && index + 1 < attempts.length) {
+      await response.body?.cancel().catch(() => {});
+      continue;
+    }
+    if (response.ok && pinKey) {
+      if (pins.size >= 1000) pins.delete(pins.keys().next().value);
+      pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
+    }
+    const headers = new Headers(response.headers);
+    headers.set("x-hiverouter-request-id", id);
+    headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + m.model);
+    return new Response(response.body, { headers, status });
+  }
+  return fail();
+}

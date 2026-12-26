@@ -1,3 +1,4 @@
+import { autoPolicy } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import "open-sse/index.js";
 
@@ -115,6 +116,18 @@ export async function handleChat(request, clientRawRequest = null) {
 
   // Check if model is a combo (has multiple models with fallback)
   const comboModels = await getComboModels(modelStr);
+  const policy = autoPolicy(modelStr);
+  if (policy && !comboModels) {
+    const { getModelAliases } = await import("@/lib/localDb");
+    if (!Object.hasOwn(await getModelAliases(), modelStr)) {
+      if (settings.autoRouting !== true) {
+        return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
+      }
+      const { dispatchAuto } = await import("../services/autoRouting.js");
+      return dispatchAuto({ request, body, access:keyAccess, policy, required:requiredCapabilities, sessionId, settings, contextMarker,
+        send: m => handleSingleModelChat({...body,model:m.id},m.id,clientRawRequest,request,apiKey,null,m) });
+    }
+  }
   if (comboModels) {
     // Check for combo-specific strategy first, fallback to global
     const comboStrategies = settings.comboStrategies || {};
@@ -197,8 +210,8 @@ export async function handleChat(request, clientRawRequest = null) {
 /**
  * Handle single model chat request
  */
-async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null) {
-  const modelInfo = await getModelInfo(modelStr);
+async function handleSingleModelChat(body, modelStr, clientRawRequest = null, request = null, apiKey = null, requestedModel = null, resolved = null) {
+  const modelInfo = resolved || await getModelInfo(modelStr);
 
   // If provider is null, this might be a combo name - check and handle
   if (!modelInfo.provider) {

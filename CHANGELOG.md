@@ -1,3 +1,9 @@
+# Unreleased
+
+- [Auto Routing](AUTO_ROUTING.md) can choose a connected model for each request. Enable it in the dashboard to advertise the six policies. Existing combos and aliases retain priority.
+- Local attempt history and optional verified feedback from HiveDeck inform ranking. HiveRouter can learn without HiveDeck. Keep feedback off to use transport history alone.
+- Ollama requests preserve JSON object and schema response formats for structured edits.
+
 # v0.5.132 (2026-12-17)
 
 ## Fixes

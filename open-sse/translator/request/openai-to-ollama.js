@@ -25,6 +25,15 @@ export function openaiToOllamaRequest(model, body, stream) {
     stream: stream
   };
 
+  // Preserve structured responses for clients that validate multi-file edits.
+  const format = body.response_format;
+  if (format?.type === "json_object") {
+    result.format = "json";
+  } else if (format?.type === "json_schema") {
+    const schema = format.json_schema?.schema;
+    if (schema && typeof schema === "object" && !Array.isArray(schema)) result.format = schema;
+  }
+
   // Temperature
   if (body.temperature !== undefined) {
     result.options = result.options || {};
