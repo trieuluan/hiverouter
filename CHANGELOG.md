@@ -1,3 +1,9 @@
+# v0.6.10 (2026-12-27)
+
+- Auto can try up to three eligible models after connection failures or HTTP 429, 502, 503 and 504 responses before using the configured backup combo. The combo skips endpoints already tried.
+- Avoid replaying active tool exchanges, provider-managed continuations and streams that have started producing output. Recorded transport failures put the model on cooldown for 60 seconds for that client.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.10` and restart HiveRouter.
+
 # v0.6.9 (2026-12-27)
 
 - Rank Auto candidates with little history using comparable model generations, task capabilities and matching Aider Polyglot coding results. Verified outcomes gain weight for each task as history grows.
