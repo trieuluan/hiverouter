@@ -1,4 +1,4 @@
-# Unreleased
+# v0.5.133 (2026-12-27)
 
 - [Auto Routing](AUTO_ROUTING.md) can choose a connected model for each request. Enable it in the dashboard to advertise the six policies. Existing combos and aliases retain priority.
 - Local attempt history and optional verified feedback from HiveDeck inform ranking. HiveRouter can learn without HiveDeck. Keep feedback off to use transport history alone.
