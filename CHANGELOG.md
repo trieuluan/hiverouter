@@ -1,3 +1,9 @@
+# v0.6.12 (2026-12-27)
+
+- Auto can explore comparable models at the start of a new task. Adjust the exploration and discovery rates in Auto Routing. Verified results reduce exploration as evidence accumulates.
+- Show learning status and verified outcome counts per task type. Keep existing sessions pinned and skip exploration during tool continuations.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.12` and restart HiveRouter.
+
 # v0.6.11 (2026-12-27)
 
 - Report context limits for dynamically discovered models using the provider and full model ID. Preserve explicit provider limits when refreshing the catalog.
