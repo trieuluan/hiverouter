@@ -1,4 +1,3 @@
-import { codexCatalog } from "@/lib/codexCatalog";
 import { NextResponse } from "next/server";
 import { getProviderConnectionById } from "@/lib/localDb";
 import { getProviderModels, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
@@ -27,6 +26,7 @@ export async function POST(request, { params }) {
     let models = getProviderModels(alias);
 
     if (providerId === "codex") {
+      const { codexCatalog } = await import("@/lib/codexCatalog");
       const catalog = await codexCatalog(connection);
       if (catalog.models.length) models = catalog.models.filter(m => !m.quotaFamily);
       const enabled = connection.providerSpecificData?.enabledModels;

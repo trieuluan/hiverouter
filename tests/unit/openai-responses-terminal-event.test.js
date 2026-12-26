@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { createSSETransformStreamWithLogger } from "../../open-sse/utils/stream.js";
 
-async function runTransform(input) {
+async function runTransform(input, sourceFormat = FORMATS.OPENAI_RESPONSES) {
   const encoder = new TextEncoder();
   const stream = new ReadableStream({
     start(controller) {
@@ -15,7 +15,7 @@ async function runTransform(input) {
   const output = stream.pipeThrough(
     createSSETransformStreamWithLogger(
       FORMATS.OPENAI_RESPONSES,
-      FORMATS.OPENAI_RESPONSES,
+      sourceFormat,
       "codex",
       null,
       null,
@@ -93,4 +93,13 @@ describe("OpenAI Responses streaming termination", () => {
     expect(output.match(/data: \[DONE\]/g)).toHaveLength(1);
     expect(output).not.toContain("data: null");
   });
+});
+
+it.each(["", "data: [DONE]\n\n"])("ends translated Codex chat once with upstream trailer %j", async (trailer) => {
+  const event = { type: "response.completed", response: { id: "r", status: "completed", output: [],
+    usage: { input_tokens: 9, output_tokens: 2, total_tokens: 11 } } };
+  const out = await runTransform("event: response.completed\ndata: " + JSON.stringify(event) + "\n\n" + trailer, FORMATS.OPENAI);
+  expect(out.match(/data: \[DONE\]/g)).toHaveLength(1);
+  expect(out.endsWith("data: [DONE]\n\n")).toBe(true);
+  expect(out).toContain("finish_reason");
 });

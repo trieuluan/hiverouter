@@ -107,7 +107,7 @@ function CallbackContent() {
         {status === "denied" && <p>Authorization declined. Return to HiveRouter.</p>}
         {status === "processing" && (
           <>
-            <div className="size-16 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">
+            <div className="size-16 mx-auto mb-4 rounded-full bg-brand-500/10 flex items-center justify-center">
               <span className="material-symbols-outlined text-3xl text-primary animate-spin">progress_activity</span>
             </div>
             <h1 className="text-xl font-semibold mb-2">Processing...</h1>
@@ -123,6 +123,18 @@ function CallbackContent() {
             <h1 className="text-xl font-semibold mb-2">Authorization Successful!</h1>
             <p className="text-text-muted">
               {status === "success" ? "This window will close automatically..." : "You can close this tab now."}
+            </p>
+          </>
+        )}
+
+        {status === "error" && (
+          <>
+            <div className="size-16 mx-auto mb-4 rounded-full bg-red-100 dark:bg-red-900/30 flex items-center justify-center">
+              <span className="material-symbols-outlined text-3xl text-red-600">error</span>
+            </div>
+            <h1 className="text-xl font-semibold mb-2">Authorization Failed</h1>
+            <p className="text-text-muted break-words">
+              {searchParams.get("error_description") || searchParams.get("error") || "The authorization was not completed."}
             </p>
           </>
         )}
@@ -155,7 +167,7 @@ export default function CallbackPage() {
     <Suspense fallback={
       <div className="min-h-screen flex items-center justify-center bg-bg">
         <div className="text-center p-8">
-          <div className="size-16 mx-auto mb-4 rounded-full bg-primary/10 flex items-center justify-center">
+          <div className="size-16 mx-auto mb-4 rounded-full bg-brand-500/10 flex items-center justify-center">
             <span className="material-symbols-outlined text-3xl text-primary animate-spin">progress_activity</span>
           </div>
           <p className="text-text-muted">Loading...</p>

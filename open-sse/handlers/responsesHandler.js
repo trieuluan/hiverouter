@@ -9,6 +9,9 @@ import { normalizeToolOutputImages } from "../utils/toolImageNormalize.js";
 import { createResponsesApiTransformStream } from "../transformer/responsesTransformer.js";
 import { convertResponsesStreamToJson } from "../transformer/streamToJsonConverter.js";
 import { SSE_HEADERS_CORS } from "../utils/sseConstants.js";
+import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { createErrorResult } from "../utils/error.js";
+import { ResponsesJsonIdleTimeoutError } from "../utils/responsesJsonIdleTimeout.js";
 
 /**
  * Handle /v1/responses request
@@ -72,6 +75,9 @@ export async function handleResponsesCore({ body, modelInfo, credentials, log, o
         })
       };
     } catch (error) {
+      if (error instanceof ResponsesJsonIdleTimeoutError) {
+        return createErrorResult(HTTP_STATUS.GATEWAY_TIMEOUT, error.message);
+      }
       console.error("[Responses API] Stream-to-JSON conversion failed:", error);
       return {
         success: false,

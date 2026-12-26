@@ -6,6 +6,7 @@ vi.mock("@/lib/usageDb.js", () => ({
   saveRequestUsage: vi.fn(async () => {}),
 }));
 
+import { handleForcedSSEToJson } from "../../open-sse/handlers/chatCore/sseToJsonHandler.js";
 import { handleNonStreamingResponse } from "../../open-sse/handlers/chatCore/nonStreamingHandler.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 import { saveRequestDetail, saveRequestUsage } from "@/lib/usageDb.js";
@@ -123,4 +124,10 @@ it.each([[true, 42], [false, 2042]])("returns exact usage on opt-in (%s) and sav
   expect(saveRequestUsage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     requestId: "test-id", tokens: expect.objectContaining({ prompt_tokens: 42 })
   }));
+});
+
+it("reports the resolved route for forced Chat SSE converted to JSON", async () => {
+  const ctx = context(sse([{ choices: [{ delta: {content: "ok"}, finish_reason: "stop" }] }]), FORMATS.OPENAI);
+  const result = await handleForcedSSEToJson(ctx);
+  expect(result.response.headers.get("x-9router-model")).toBe("kiro/test-model");
 });

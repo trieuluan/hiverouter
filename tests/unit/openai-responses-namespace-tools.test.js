@@ -16,6 +16,8 @@ import { translateNonStreamingResponse } from "../../open-sse/handlers/chatCore/
 import { initState } from "../../open-sse/translator/index.js";
 import { FORMATS } from "../../open-sse/translator/formats.js";
 
+import { RESPONSES_NAMESPACES } from "../../open-sse/translator/schema/blocks.js";
+
 const NS_TOOL = {
   type: "namespace",
   name: "mcp__fx",
@@ -50,11 +52,14 @@ describe("Responses namespace tools → OpenAI Chat", () => {
       null
     );
 
-    expect(out.tools.map((t) => t.function.name)).toEqual(["mcp__fx__echo", "mcp__fx__add"]);
-    expect(out._namespaceToolMap).toEqual({
-      mcp__fx__echo: { namespace: "mcp__fx", name: "echo" },
-      mcp__fx__add: { namespace: "mcp__fx", name: "add" },
-    });
+    const names = out.tools.map((t) => t.function.name);
+    expect(new Set(names).size).toBe(2);
+    const map = out._toolNameMap.get(RESPONSES_NAMESPACES);
+    for (const [i, tool] of NS_TOOL.tools.entries()) {
+      const metadata = { namespace: "mcp__fx", name: tool.name, type: "function" };
+      expect(map.get(names[i])).toEqual(metadata);
+      expect(map.get(`mcp__fx__${tool.name}`)).toEqual(metadata);
+    }
   });
 
   it("re-flattens namespaced function_call history", () => {
@@ -71,13 +76,13 @@ describe("Responses namespace tools → OpenAI Chat", () => {
       null
     );
     const assistant = out.messages.find((m) => m.role === "assistant");
-    expect(assistant.tool_calls[0].function.name).toBe("mcp__fx__echo");
+    expect(assistant.tool_calls[0].function.name).toBe(out.tools[0].function.name);
   });
 
   it("restores namespace + name on streamed function_call items", () => {
     const state = {
       ...initState(FORMATS.OPENAI_RESPONSES),
-      namespaceToolMap: { mcp__fx__echo: { namespace: "mcp__fx", name: "echo" } },
+      toolNameMap: openaiResponsesToOpenAIRequest("m", { input: "hi", tools: [NS_TOOL] }, true, null)._toolNameMap,
     };
     const events = [
       ...(openaiToOpenAIResponsesResponse(
@@ -115,7 +120,7 @@ describe("Responses namespace tools → OpenAI Chat", () => {
       FORMATS.OPENAI,
       FORMATS.OPENAI_RESPONSES,
       null,
-      { mcp__fx__echo: { namespace: "mcp__fx", name: "echo" } }
+      openaiResponsesToOpenAIRequest("m", { input: "hi", tools: [NS_TOOL] }, false, null)._toolNameMap
     );
     expect(res.output[0]).toMatchObject({ type: "function_call", name: "echo", namespace: "mcp__fx" });
   });
