@@ -1,3 +1,4 @@
+import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask } from "./coldRanking.js";
 import { readFile } from "node:fs/promises";
@@ -155,6 +156,12 @@ export async function dispatchAuto({
   settings,
   contextMarker,
 }) {
+  const supplied = request.headers.get("x-hiverouter-request");
+  const trace = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(supplied) ? supplied : randomUUID();
+  // Never log request bodies, API keys, session identifiers or upstream errors.
+  const decision = (action, fields = {}) =>
+    log.info("AUTO", JSON.stringify({ trace, policy, action, ...fields }));
+  decision("start");
   const client = await clientId(request);
   const pinKey = sessionId && JSON.stringify([client, sessionId, policy]);
   const saved = pins.get(pinKey);
@@ -199,24 +206,41 @@ export async function dispatchAuto({
     seen.add(key);
     attempts.push(m);
   }
-  const backup = async () => {
-    if (
-      !onEmpty ||
-      continuation ||
-      contextMarker ||
-      request.signal?.aborted ||
-      !allowsComboFallback(policy, settings.autoMaxPrice)
-    )
+  const backup = async (reason) => {
+    const blocked = request.signal?.aborted ? "aborted"
+      : continuation ? "continuation"
+      : contextMarker ? "context_requirement"
+      : !onEmpty ? "no_combo"
+      : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
+    if (blocked) {
+      decision("skip_combo", { reason, blocked });
       return null;
-    return onEmpty(excluded);
+    }
+    decision("try_combo", { reason, excluded: excluded.size });
+    const response = await onEmpty(excluded, decision);
+    decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
+    return response;
   };
-  if (!attempts.length) return (await backup()) ?? fail();
-  if (continuation && pin && attempts[0].id !== pin.id) return fail();
+  if (!attempts.length) return (await backup("no_eligible_model")) ?? fail();
+  if (continuation && pin && attempts[0].id !== pin.id) {
+    decision("stop", { reason: "pinned_model_unavailable" });
+    return fail();
+  }
   for (const [index, m] of attempts.entries()) {
-    if (request.signal?.aborted) return new Response(null, { status: 499 });
+    if (request.signal?.aborted) {
+      decision("stop", { reason: "aborted" });
+      return new Response(null, { status: 499 });
+    }
     const id = randomUUID(),
       start = Date.now();
-    let response = await sendAttempt(send, m, request.signal, continuation);
+    decision("attempt", { id, model: m.id, continuation });
+    let response;
+    try {
+      response = await sendAttempt(send, m, request.signal, continuation);
+    } catch (error) {
+      decision("stop", { id, reason: request.signal?.aborted || error?.name === "AbortError" ? "aborted" : "dispatch_error" });
+      throw error;
+    }
     if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
       const peek = await peekStreamForContent(response.body);
       if (peek.outcome === "empty" && !isNoRetryFinish(peek.finishReason)) {
@@ -256,15 +280,21 @@ export async function dispatchAuto({
         console.warn("Auto telemetry unavailable", e.message);
       }
     }
+    if (!response.ok || index > 0) {
+      decision("result", { id, model: m.id, status, ms,
+        reason: request.signal?.aborted ? "aborted" : response.ok ? "recovered" :
+          !retry ? "non_retryable" : continuation ? "continuation" : "retryable" });
+    }
     if (retry && !request.signal?.aborted && !continuation) {
       excluded.add(m.provider + "/" + m.model);
       if (index + 1 === attempts.length) {
-        const result = await backup();
+        const result = await backup("attempts_exhausted");
         if (result) {
           await response.body?.cancel().catch(() => {});
           return result;
         }
       } else {
+        decision("next_model", { from: m.id, to: attempts[index + 1].id, status });
         await response.body?.cancel().catch(() => {});
         continue;
       }

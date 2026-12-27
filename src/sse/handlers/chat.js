@@ -154,9 +154,13 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      const onEmpty = async (excluded) => {
+      const onEmpty = async (excluded, decision) => {
         const members = await getComboModels(fallback);
-        if (!members?.length || (await enforceKeyAccess(keyAccess, fallback)) || request.signal?.aborted) {
+        const blocked = !members?.length ? "missing_or_empty"
+          : (await enforceKeyAccess(keyAccess, fallback)) ? "access_denied"
+          : request.signal?.aborted ? "aborted" : null;
+        if (blocked) {
+          decision("skip_combo", { blocked });
           return null;
         }
         const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, { ...context, excluded });

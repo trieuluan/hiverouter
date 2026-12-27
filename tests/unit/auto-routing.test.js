@@ -268,3 +268,27 @@ it("explores only on a fresh request, pins the choice, and never probes", async 
   expect(send).toHaveBeenCalledTimes(4);
   expect(ctx.db.get("SELECT count(*) AS n FROM auto_attempts WHERE mode='discover'").n).toBe(1);
 });
+
+it("correlates failover without logging credentials or the prompt", async () => {
+  const trace = crypto.randomUUID();
+  const spy = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    const request = new Request("http://localhost", {
+      headers: { "x-hiverouter-request": trace, "x-api-key": "secret-never-log" },
+    });
+    await route(async () => new Response(null, { status: 503 }),
+      { messages: [{ role: "user", content: "private-prompt" }] },
+      async () => new Response("ok"), { request });
+    const lines = JSON.stringify(spy.mock.calls);
+    for (const keyword of [trace, "next_model", "attempts_exhausted", "combo_result"]) {
+      expect(lines).toContain(keyword);
+    }
+    expect(lines).not.toMatch(/secret-never-log|private-prompt/);
+    spy.mockClear();
+    await route(async () => new Response(null, { status: 503 }), { previous_response_id: "secret-ref" });
+    expect(JSON.stringify(spy.mock.calls)).toContain("continuation");
+    expect(JSON.stringify(spy.mock.calls)).not.toMatch(/next_model|try_combo|secret-ref/);
+  } finally {
+    spy.mockRestore();
+  }
+});
