@@ -9,15 +9,17 @@ vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ autoRouting: true, autoFeedback: true }),
   getProviderConnections: async () => [
     { provider: "test" },
+    ...(ctx.more ? [{ provider: "vendor" }] : []),
     ...(ctx.local ? [{ provider: "ollama-local" }] : []),
   ],
   getPricingForModel: async () => null,
 }));
 vi.mock("@/app/api/v1/models/route.js", () => ({
   buildModelsList: async () => [
-    { id: "test/a" },
-    { id: "test/b" },
-    { id: "other/c" },
+    { id: "test/a", capabilities: { tools: ctx.tools } },
+    { id: "test/b", capabilities: { tools: ctx.tools } },
+    ...(ctx.more ? [{ id: "test/c" }] : []),
+    { id: ctx.more ? "vendor/c" : "other/c" },
     { id: "ollama-local/demo:CLOUD" },
     { id: "combo/foo", owned_by: "combo" },
   ],
@@ -32,7 +34,7 @@ vi.mock("../../src/sse/services/model.js", () => ({
 import { dispatchAuto, candidates, store } from "../../src/sse/services/autoRouting.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
-  ctx.local = false;
+  ctx.local = ctx.more = ctx.tools = false;
   const sql = new DatabaseSync(":memory:");
   ctx.db = Object.fromEntries(
     ["run", "get", "all"].map((op) => [op, (text, values = []) => sql.prepare(text)[op](...values)]),
@@ -177,7 +179,7 @@ it("switches after a reset on a new user turn with historical tools", async () =
   );
 });
 
-it.each([429, 502, 503, 504])("uses the backup once after %i, excluding failed targets", async (status) => {
+it.each([402, 429, 502, 503, 504])("uses the backup once after %i, excluding failed targets", async (status) => {
   const send = vi.fn(async () => new Response(null, { status }));
   const backup = vi.fn(async () => new Response("backup"));
   expect(await (await route(send, {}, backup)).text()).toBe("backup");
@@ -291,4 +293,53 @@ it("correlates failover without logging credentials or the prompt", async () => 
   } finally {
     spy.mockRestore();
   }
+});
+
+it("prefers another provider after payment rejection without penalizing quality", async () => {
+  ctx.more = true;
+  const send = vi.fn().mockResolvedValueOnce(new Response(null, { status: 402 }))
+    .mockResolvedValueOnce(new Response("ok"));
+  const messages = [
+    { role: "tool", content: "past result" },
+    { role: "assistant", content: "done" },
+    { role: "user", content: "new request" },
+    { role: "system", content: [{ type: "text", text: "environment" }] },
+  ];
+  expect((await route(send, { messages })).status).toBe(200);
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/a", "vendor/c"]);
+  expect(send.mock.calls[0].slice(1)).toEqual([false, true]);
+  expect((await candidates({}, null, "one")).find(m => m.id === "test/a"))
+    .toMatchObject({ reason: "Quota cooldown", samples: 0, ms: null });
+});
+
+it.each([
+  { messages: [{ role: "user", content: [{ type: "tool_result" }, { type: "text" }] },
+    { role: "developer", content: "note" }] },
+  { input: [{ type: "function_call_output", output: "ok" }] },
+  { previous_response_id: "old" },
+  { container: "old" },
+  { messages: [{ role: "user", content: "hello" }, { role: "system", content: [{ type: "unknown" }] }] },
+])("blocks both credit retry and fallback for %j", async (body) => {
+  const send = vi.fn(async () => new Response(null, { status: 402 }));
+  const backup = vi.fn();
+  expect((await route(send, body, backup)).status).toBe(402);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0].slice(1)).toEqual([true, false]);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("allows a hosted tool declaration on 402 but stops on ambiguous transport failure", async () => {
+  ctx.tools = true;
+  const send = vi.fn().mockResolvedValueOnce(new Response(null, { status: 402 }))
+    .mockResolvedValueOnce(new Response(null, { status: 503 }));
+  const backup = vi.fn();
+  expect((await route(send, { input: "hi", tools: [{ type: "web_search" }] }, backup)).status).toBe(503);
+  expect(send.mock.calls[0].slice(1)).toEqual([true, true]);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("respects terminal payment errors", async () => {
+  const send = vi.fn(async () => new Response(null, { status: 402, headers: { "x-should-retry": "false" } }));
+  expect((await route(send, {})).status).toBe(402);
+  expect(send).toHaveBeenCalledTimes(1);
 });

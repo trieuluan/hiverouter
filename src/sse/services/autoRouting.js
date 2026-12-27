@@ -98,37 +98,32 @@ const pins = new Map();
 
 // A new user turn may contain old tool results in its history. Only replay a
 // stateless inference request, never an active tool exchange or hosted action.
-function requiresContinuity(body) {
-  if (body.previous_response_id || body.conversation || body.background || body.mcp_servers?.length)
-    return true;
-  if (body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type))) return true;
+function continuityReason(body) {
+  if (body.previous_response_id || body.conversation || body.background || body.mcp_servers?.length ||
+      body.continuationToken || body.container) return "stateful";
   const messages = body.messages ?? body.input;
-  if (!Array.isArray(messages)) return false;
+  if (!Array.isArray(messages)) return messages == null || typeof messages === "string" ? null : "unknown";
+  const toolPart = (part) => /(?:_call|_call_output|tool_result|tool_use)$/.test(part?.type);
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
-    if (!msg || typeof msg !== "object") continue;
-    if (
-      msg.role === "tool" ||
-      msg.role === "function" ||
-      msg.tool_call_id ||
-      msg.tool_calls?.length ||
-      msg.function_call ||
-      /(_call|_call_output|tool_result|tool_use)$/.test(msg.type)
-    )
-      return true;
-    if (
-      Array.isArray(msg.content) &&
-      msg.content.some((part) => /(?:tool_use|tool_result|_call|_call_output)$/.test(part?.type))
-    )
-      return true;
-    if (msg.role === "user") return false;
+    if (!msg || typeof msg !== "object") return "unknown";
+    if (msg.role === "tool" || msg.role === "function" || msg.tool_call_id ||
+        msg.tool_calls?.length || msg.function_call || toolPart(msg) ||
+        (Array.isArray(msg.content) && msg.content.some(toolPart))) return "tool_exchange";
+    if (msg.type != null && msg.type !== "message") return "unknown";
+    const note = msg.role === "system" || msg.role === "developer";
+    if (typeof msg.content !== "string" && !(Array.isArray(msg.content) && msg.content.length &&
+        msg.content.every((part) => ["text", "input_text"].includes(part?.type) ||
+          (!note && ["image", "input_image", "image_url", "document"].includes(part?.type))))) return "unknown";
+    if (note) continue;
+    return msg.role === "user" ? null : "unfinished_turn";
   }
-  return false;
+  return messages.length ? "unknown" : null;
 }
 
-async function sendAttempt(send, model, signal, continuation) {
+async function sendAttempt(send, model, signal, continuation, creditRecovery) {
   try {
-    return await send(model, continuation);
+    return await send(model, continuation, creditRecovery);
   } catch (error) {
     if (signal?.aborted || error?.name === "AbortError") throw error;
     const code = error?.cause?.code ?? error?.code;
@@ -193,7 +188,11 @@ export async function dispatchAuto({
       { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
       { status: 503 },
     );
-  const continuation = requiresContinuity(body);
+  const continuity = continuityReason(body);
+  // Hosted tool declarations protect ambiguous transport failures. A payment
+  // refusal before generation on a fresh turn is safe to route elsewhere.
+  const hosted = body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type));
+  const continuation = Boolean(continuity || hosted);
   const pick = !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
   const ordered = pick ? [pick.model, ...ranked] : ranked;
   const excluded = new Set();
@@ -202,13 +201,14 @@ export async function dispatchAuto({
   for (const m of ordered) {
     const key = m.provider + "/" + m.model;
     if (m.reason === "Quota cooldown" || m.reason === "Connection cooldown" || m.reason === "Quality cooldown") excluded.add(key);
-    if (m.reason || excluded.has(key) || seen.has(key) || attempts.length >= (continuation ? 1 : 3)) continue;
+    if (m.reason || excluded.has(key) || seen.has(key)) continue;
     seen.add(key);
     attempts.push(m);
   }
+  const maxAttempts = Math.min(attempts.length, continuity ? 1 : 3);
   const backup = async (reason) => {
     const blocked = request.signal?.aborted ? "aborted"
-      : continuation ? "continuation"
+      : continuity || (hosted && reason !== "payment_required") ? "continuation"
       : contextMarker ? "context_requirement"
       : !onEmpty ? "no_combo"
       : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
@@ -217,26 +217,27 @@ export async function dispatchAuto({
       return null;
     }
     decision("try_combo", { reason, excluded: excluded.size });
-    const response = await onEmpty(excluded, decision);
+    const response = await onEmpty(excluded, decision, continuation);
     decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
     return response;
   };
   if (!attempts.length) return (await backup("no_eligible_model")) ?? fail();
-  if (continuation && pin && attempts[0].id !== pin.id) {
+  if (continuity && pin && attempts[0].id !== pin.id) {
     decision("stop", { reason: "pinned_model_unavailable" });
     return fail();
   }
-  for (const [index, m] of attempts.entries()) {
+  for (let index = 0; index < maxAttempts; index++) {
+    const m = attempts[index];
     if (request.signal?.aborted) {
       decision("stop", { reason: "aborted" });
       return new Response(null, { status: 499 });
     }
     const id = randomUUID(),
       start = Date.now();
-    decision("attempt", { id, model: m.id, continuation });
+    decision("attempt", { id, model: m.id, continuation, guard: continuity || (hosted ? "hosted_tools" : undefined) });
     let response;
     try {
-      response = await sendAttempt(send, m, request.signal, continuation);
+      response = await sendAttempt(send, m, request.signal, continuation, !continuity);
     } catch (error) {
       decision("stop", { id, reason: request.signal?.aborted || error?.name === "AbortError" ? "aborted" : "dispatch_error" });
       throw error;
@@ -259,7 +260,10 @@ export async function dispatchAuto({
     const mode = index ? "failover" : pick?.mode ?? (pin?.id === m.id ? "pinned" : "exploit");
     const status = response.status;
     const ms = Date.now() - start;
-    const retry = [429, 502, 503, 504].includes(status);
+    const payment = status === 402;
+    const retry = (payment || [429, 502, 503, 504].includes(status)) &&
+      response.headers.get("x-should-retry") !== "false";
+    const protectedTurn = continuity || (hosted && !payment);
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
         db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode) VALUES (?,?,?,?,?,?,?,?,?)", [
@@ -283,17 +287,22 @@ export async function dispatchAuto({
     if (!response.ok || index > 0) {
       decision("result", { id, model: m.id, status, ms,
         reason: request.signal?.aborted ? "aborted" : response.ok ? "recovered" :
-          !retry ? "non_retryable" : continuation ? "continuation" : "retryable" });
+          !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? "payment_required" : "retryable" });
     }
-    if (retry && !request.signal?.aborted && !continuation) {
+    if (retry && !request.signal?.aborted && !protectedTurn) {
       excluded.add(m.provider + "/" + m.model);
-      if (index + 1 === attempts.length) {
-        const result = await backup("attempts_exhausted");
+      if (index + 1 === maxAttempts) {
+        const result = await backup(payment ? "payment_required" : "attempts_exhausted");
         if (result) {
           await response.body?.cancel().catch(() => {});
           return result;
         }
       } else {
+        if (payment) {
+          // Prefer another eligible provider with a separate credit balance.
+          const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider);
+          if (other > index + 1) attempts.splice(index + 1, 0, attempts.splice(other, 1)[0]);
+        }
         decision("next_model", { from: m.id, to: attempts[index + 1].id, status });
         await response.body?.cancel().catch(() => {});
         continue;

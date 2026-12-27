@@ -170,7 +170,7 @@ export class BaseExecutor {
         const cl = response.headers?.get?.("content-length") || "?";
         dbg("FETCH", `${this.provider.toUpperCase()} ← ${response.status} | ttft=${Date.now() - fetchT0}ms | ct=${ct} | cl=${cl}`);
 
-        if (autoAttempt && [429, 502, 503, 504].includes(response.status)) {
+        if (autoAttempt && [402, 429, 502, 503, 504].includes(response.status)) {
           return { response, url, headers, transformedBody };
         }
 

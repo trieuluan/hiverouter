@@ -107,3 +107,14 @@ describe("combo fallback — request-scoped 4xx from a member", () => {
     expect(handleSingleModel).toHaveBeenCalledTimes(2);
   });
 });
+
+it.each([502, 503, 200, 402])("protects hosted actions when a backup returns %i", async status => {
+  const result = new Response(null, { status, headers: status === 402 ? { "x-should-retry": "false" } : {} });
+  const handleSingleModel = vi.fn(async () => result);
+  const response = await handleComboChat({
+    body: {}, models: ["a/one", "b/two"], handleSingleModel, paymentOnly: true,
+    comboName: "backup", comboStrategy: "fallback", log: silentLog,
+  });
+  expect(response).toBe(result);
+  expect(handleSingleModel).toHaveBeenCalledTimes(1);
+});

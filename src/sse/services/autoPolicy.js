@@ -17,8 +17,14 @@ export function rankModels(
   const priors = coldPriors(pool, task, benchmarks);
   const stats = new Map();
   for (const e of events) {
-    const weight = 2 ** (-Math.max(0, now - e.at) / 86400000);
     const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
+    // Payment rejection is specific to the available budget, not model quality.
+    if (e.status === 402 || e.status === 429) s.until = Math.max(s.until, e.at + 60000);
+    if (e.status === 402) {
+      stats.set(e.model, s);
+      continue;
+    }
+    const weight = 2 ** (-Math.max(0, now - e.at) / 86400000);
     if ((e.task || "general") === task) {
       s.visits += weight;
       if (e.mode && e.mode !== "pinned" && e.at > (s.modeAt ?? -1)) {
@@ -43,7 +49,6 @@ export function rankModels(
       s.judged += weight;
       if (e.verdict === "pass") s.pass += weight;
     }
-    if (e.status === 429) s.until = Math.max(s.until, e.at + 60000);
     if ([502, 503, 504].includes(e.status)) {
       s.connectionUntil = Math.max(s.connectionUntil || 0, e.at + 60000);
     }
@@ -109,7 +114,7 @@ export function rankModels(
         ranking,
         quality,
         samples: s?.n || 0,
-        ms: s ? Math.round(s.latency / s.w) : null,
+        ms: s?.w ? Math.round(s.latency / s.w) : null,
       };
     })
     .sort(

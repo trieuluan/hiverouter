@@ -154,7 +154,7 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      const onEmpty = async (excluded, decision) => {
+      const onEmpty = async (excluded, decision, continuation) => {
         const members = await getComboModels(fallback);
         const blocked = !members?.length ? "missing_or_empty"
           : (await enforceKeyAccess(keyAccess, fallback)) ? "access_denied"
@@ -163,7 +163,7 @@ export async function handleChat(request, clientRawRequest = null) {
           decision("skip_combo", { blocked });
           return null;
         }
-        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, { ...context, excluded });
+        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, { ...context, excluded, continuation });
         if (!response) return null;
         const headers = new Headers(response.headers);
         headers.set("x-hiverouter-fallback", fallback);
@@ -173,7 +173,7 @@ export async function handleChat(request, clientRawRequest = null) {
         request, body, access: keyAccess, policy, required: detectRequiredCapabilities(body),
         sessionId, settings, contextMarker,
         onEmpty: fallback ? onEmpty : null,
-        send: (m, continuation) => handleSingleModelChat({ ...structuredClone(body), model: m.id }, m.id, { ...context, continuation }, null, m),
+        send: (m, continuation, creditRecovery) => handleSingleModelChat({ ...structuredClone(body), model: m.id }, m.id, { ...context, continuation, creditRecovery }, null, m),
       });
     }
   }
@@ -227,6 +227,10 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   }
   const capabilityRank = required.size ? createCapabilityRanker(required, comboLookup, path) : null;
   const child = { ...context, path, comboLookup, deferUnsupported: null };
+  // Never fan a hosted action out to parallel seats after a preflight refusal.
+  if (comboStrategy === "fusion" && context.continuation) {
+    return context.path ? errorResponse(402, "Hosted tools cannot retry through fusion") : null;
+  }
   if (comboStrategy === "fusion") {
     const panel = [];
     const remaining = [];
@@ -277,6 +281,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   log.info("CHAT", `Combo "${modelStr}" with ${models.length} models (strategy: ${comboStrategy}, sticky: ${comboStickyLimit})`);
   return handleComboChat({
     body, models, comboLookup, capabilityRank, deferUnsupported,
+    paymentOnly: context.continuation,
     handleSingleModel: withCapacityAdapterStripping(
       (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
       adapterAdded
@@ -389,6 +394,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       modelInfo: { provider, model },
       // Auto owns retries. Never multiply its attempts at the transport layer.
       autoAttempt: Boolean(resolved || context.excluded),
+      getCreditPricing: context.excluded || context.creditRecovery
+        ? () => getPricingForModel(provider, model) : null,
       accountChanged: excludeConnectionIds.size > 0,
       credentials: refreshedCredentials,
       log,
@@ -440,7 +447,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         provider, model, (...args) => getPricingForModel(...args), meterId);
     }
 
-    if (context.continuation || ((resolved || context.excluded) && [502, 503, 504].includes(result.status))) {
+    if (context.continuation || ((resolved || context.excluded) && [402, 502, 503, 504].includes(result.status))) {
       return result.response;
     }
 

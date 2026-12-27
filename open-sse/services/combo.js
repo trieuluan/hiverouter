@@ -374,6 +374,7 @@ export async function handleComboChat({
   comboLookup = null,
   capabilityRank = null,
   deferUnsupported = null,
+  paymentOnly = false,
   sessionId = null,
   smartPolicy = "smart",
   sessionSticky = true,
@@ -499,7 +500,9 @@ export async function handleComboChat({
 
     try {
       const result = defer ? await run(body, modelStr, defer) : await run(body, modelStr);
-      
+      if (result.headers?.get?.("x-should-retry") === "false" ||
+          (paymentOnly && result.status !== 402)) return result;
+
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would
       // otherwise be delivered as a successful empty answer with no failover.
@@ -642,6 +645,7 @@ export async function handleComboChat({
       if (!lastStatus) lastStatus = result.status;
       log.warn("COMBO", `Model ${modelStr} failed, trying next`, { status: result.status });
     } catch (error) {
+      if (paymentOnly) throw error;
       // Catch unexpected exceptions to ensure fallback continues
       onFailure?.(modelStr);
       lastError = error.message || String(error);
