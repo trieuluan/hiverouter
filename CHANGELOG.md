@@ -1,3 +1,9 @@
+# v0.6.14 (2026-12-28)
+
+- Auto reduces the output limit once when a provider reports an affordable token count with HTTP 402. If the request still fails, Auto prefers another eligible provider before the configured backup combo.
+- Keep payment failures out of model quality scores and protect active tool exchanges from retries, including when a system note follows a tool result.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.14` and restart HiveRouter.
+
 # v0.6.13 (2026-12-27)
 
 - Trace Auto routing decisions by request ID, including model changes, combo attempts and the reasons fallback was skipped.
