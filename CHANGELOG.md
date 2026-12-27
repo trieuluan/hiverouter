@@ -1,3 +1,10 @@
+# v0.6.15 (2026-12-28)
+
+- Auto Best ranks eligible models by quality and verified feedback. It skips random exploration and removes price and latency from the score.
+- Inspect the latest routing decision, candidate scores, exclusions and fallback results in Auto Routing. Optional local benchmarks cover coding, review, planning, reasoning and general tasks. See AUTO_ROUTING.md in the source repository.
+- Recover from explicit HTTP 402 budget refusals after completed client tool results. Auto can lower the output limit or try a backup while guarding pending calls and ambiguous failures.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.15` and restart HiveRouter.
+
 # v0.6.14 (2026-12-28)
 
 - Auto reduces the output limit once when a provider reports an affordable token count with HTTP 402. If the request still fails, Auto prefers another eligible provider before the configured backup combo.
