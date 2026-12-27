@@ -1,3 +1,9 @@
+# v0.6.13 (2026-12-27)
+
+- Trace Auto routing decisions by request ID, including model changes, combo attempts and the reasons fallback was skipped.
+- Distinguish tool continuations, access restrictions, context requirements and budget limits without logging prompts or credentials in the new events.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.13` and restart HiveRouter.
+
 # v0.6.12 (2026-12-27)
 
 - Auto can explore comparable models at the start of a new task. Adjust the exploration and discovery rates in Auto Routing. Verified results reduce exploration as evidence accumulates.
