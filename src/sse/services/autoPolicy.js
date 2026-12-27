@@ -83,8 +83,8 @@ export function rankModels(
       const cost = price == null ? 1 : price / (price + 10);
       const points = {
         session: sticky === m.id ? 100 : 0,
-        reliability: -errors * 5,
-        speed: -(latency / (latency + 2000)) * (policy === "fast" ? 4 : 1),
+        reliability: policy === "best" ? 0 : -errors * 5,
+        speed: policy === "best" ? 0 : -(latency / (latency + 2000)) * (policy === "fast" ? 4 : 1),
         price: -cost * (policy === "economy" ? 4 : policy === "best" ? 0 : 0.5),
         quality: ((quality ?? cold.prior) - 0.5) * (policy === "best" ? 5 : 1),
       };
@@ -112,6 +112,7 @@ export function rankModels(
         reason,
         score,
         ranking,
+        errorRate: errors,
         quality,
         samples: s?.n || 0,
         ms: s?.w ? Math.round(s.latency / s.w) : null,
@@ -121,7 +122,9 @@ export function rankModels(
       (a, b) =>
         Number(!!a.reason) - Number(!!b.reason) ||
         b.score - a.score ||
-        (a.price ?? Infinity) - (b.price ?? Infinity) ||
+        (policy === "best" ? b.ranking.evidence - a.ranking.evidence ||
+          Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) ||
+          a.errorRate - b.errorRate : (a.price ?? Infinity) - (b.price ?? Infinity)) ||
         a.id.localeCompare(b.id),
     );
 }

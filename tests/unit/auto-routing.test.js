@@ -1,3 +1,4 @@
+import { executeWithCredit } from "../../open-sse/services/creditRecovery.js";
 import { DatabaseSync } from "node:sqlite";
 import { beforeEach, expect, it, vi } from "vitest";
 const ctx = vi.hoisted(() => ({}));
@@ -328,9 +329,14 @@ it.each([
   expect(backup).not.toHaveBeenCalled();
 });
 
+async function paymentRefusal() {
+  const response = Response.json({ error: { metadata: { affordable_tokens: 0 } } }, { status: 402 });
+  return (await executeWithCredit(async () => ({ response }), { body: { max_tokens: 500 } })).response;
+}
+
 it("allows a hosted tool declaration on 402 but stops on ambiguous transport failure", async () => {
   ctx.tools = true;
-  const send = vi.fn().mockResolvedValueOnce(new Response(null, { status: 402 }))
+  const send = vi.fn().mockResolvedValueOnce(await paymentRefusal())
     .mockResolvedValueOnce(new Response(null, { status: 503 }));
   const backup = vi.fn();
   expect((await route(send, { input: "hi", tools: [{ type: "web_search" }] }, backup)).status).toBe(503);
@@ -342,4 +348,50 @@ it("respects terminal payment errors", async () => {
   const send = vi.fn(async () => new Response(null, { status: 402, headers: { "x-should-retry": "false" } }));
   expect((await route(send, {})).status).toBe(402);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  { messages: [{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}] },
+  { messages: [{role:"tool",tool_call_id:"t",content:"done"}] },
+  { input: [{type:"function_call_output",call_id:"t",output:"done"}] },
+])("reuses completed results on proven payment refusal only %j", async body => {
+  const send = vi.fn().mockResolvedValueOnce(await paymentRefusal()).mockResolvedValueOnce(new Response("OK"));
+  expect(await (await route(send,body)).text()).toBe("OK");
+  expect(send.mock.calls.map(call => call.slice(1))).toEqual([[true,true],[true,true]]);
+  const snapshot = JSON.parse(ctx.db.get("SELECT detail FROM auto_decisions").detail);
+  expect(snapshot.attempts.map(x=>x.status)).toEqual([402,200]);
+  expect(JSON.stringify(snapshot)).not.toContain("done");
+});
+
+it.each([402,503])("does not retry ambiguous %i after tool output", async status => {
+  const send=vi.fn(async()=>new Response(null,{status}));
+  await route(send,{messages:[{role:"tool",tool_call_id:"t",content:"done"}]});
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("keeps best deterministic even with exploration at 100 percent", async()=>{
+  const send=async()=>new Response("ok");
+  await route(send,{input:"hi"});
+  const r=await route(send,{input:"hi"},null,{settings:{autoExplorePercent:100,autoDiscoverPercent:100}});
+  expect(r.headers.get("x-hiverouter-selection")).toBe("exploit");
+});
+
+it("can start at the backup during quota cooldown only for completed client results",async()=>{
+  await route(async()=>new Response(null,{status:402}),{});
+  const backup=vi.fn(async()=>new Response("ok"));
+  const send=vi.fn();
+  const result=await route(send,{messages:[{role:"tool",tool_call_id:"t",content:"done"}]},backup);
+  expect(result.status).toBe(200);
+  expect(backup.mock.calls[0][2]).toBe(true);
+  expect((await route(send,{previous_response_id:"private"},backup)).status).toBe(503);
+  expect(backup).toHaveBeenCalledTimes(1);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("does not resubmit a pending call nested inside a tool envelope",async()=>{
+  const send=vi.fn(async()=>paymentRefusal());
+  const body={messages:[{role:"tool",tool_call_id:"t",content:[{type:"tool_use"}]}]};
+  await route(send, body);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(send.mock.calls[0].slice(1)).toEqual([true,false]);
 });

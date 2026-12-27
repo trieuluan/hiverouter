@@ -2,7 +2,15 @@ export const tasks = ["general", "coding", "planning", "review", "reasoning"];
 
 export function requestTask(body) {
   const items = body.messages ?? body.input;
-  const content = Array.isArray(items) ? items.findLast((m) => m?.role === "user")?.content : items;
+  // The last Anthropic user message may contain only a tool result.
+  // Preserve the task of the user instruction, ignoring tool payloads.
+  const content = Array.isArray(items)
+    ? items.findLast(
+        (m) =>
+          m?.role === "user" &&
+          !(Array.isArray(m.content) && m.content.some((part) => part?.type === "tool_result")),
+      )?.content
+    : items;
   const text = (
     Array.isArray(content)
       ? content.map((part) => (typeof part === "string" ? part : part?.text)).join(" ")
@@ -41,6 +49,24 @@ function generation(id) {
   };
 }
 
+function benchmarkFor(benchmarks, task, id, model) {
+  // Never strip provider namespaces, versions or model variants.
+  for (const category of new Set([task, "general"])) {
+    for (const name of new Set([id, model])) {
+      const value = benchmarks?.[category]?.[name];
+      const score = value?.score ?? value;
+      if (Number.isFinite(score) && score >= 0 && score <= 1) {
+        return {
+          benchmark: score,
+          benchmarkTask: category,
+          benchmarkSource: typeof value?.source === "string" ? value.source.slice(0, 80) : "local",
+        };
+      }
+    }
+  }
+  return { benchmark: null };
+}
+
 export function coldPriors(pool, task, benchmarks) {
   const families = new Map();
   const entries = pool.map((m) => {
@@ -65,15 +91,20 @@ export function coldPriors(pool, task, benchmarks) {
     const caps = m.capabilities || {};
     const reasoning = task !== "general" && !!caps.reasoning;
     const tools = (task === "coding" || task === "review") && !!caps.tools;
-    const benchmark = benchmarks?.[task]?.[m.id] ?? benchmarks?.[task]?.[model];
-    const measured = Number.isFinite(benchmark) && benchmark >= 0 && benchmark <= 1;
+    const measurement = benchmarkFor(benchmarks, task, m.id, model);
     // Small bounded nudges. A version number is not an absolute quality score.
     const prior =
       0.5 +
       (position ? 0.06 * ((position - 1) / (count - 1) - 0.5) : 0) +
       (reasoning ? 0.03 : 0) +
-      (tools ? 0.02 : 0) +
-      (measured ? (benchmark - 0.5) * 0.3 : 0);
-    return { prior, position, count, reasoning, tools, benchmark: measured ? benchmark : null };
+      (tools ? 0.02 : 0);
+    return {
+      prior: measurement.benchmark == null ? prior : 0.5 + (measurement.benchmark - 0.5) * 0.3,
+      position,
+      count,
+      reasoning,
+      tools,
+      ...measurement,
+    };
   });
 }

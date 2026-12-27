@@ -1,3 +1,4 @@
+import { isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask } from "./coldRanking.js";
@@ -30,6 +31,7 @@ export async function store() {
   if (!db.all("PRAGMA table_info(auto_attempts)").some((column) => column.name === "mode")) {
     db.run("ALTER TABLE auto_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'exploit'");
   }
+  db.run("CREATE TABLE IF NOT EXISTS auto_decisions (client TEXT, policy TEXT, at INTEGER, detail TEXT, PRIMARY KEY(client,policy))");
   initialized.add(db);
   return db;
 }
@@ -83,13 +85,12 @@ export async function candidates(options, access, client) {
       context: m.context_length || m.capabilities?.contextWindow,
     });
   }
-  let benchmarks;
-  if (options.task === "coding") {
-    try {
-      benchmarks = JSON.parse(await readFile(DATA_DIR + "/auto-aider.json", "utf8"));
-    } catch {
-      /* Offline or no local benchmark snapshot. */
-    }
+  const [catalog, local] = await Promise.all(["auto-aider.json", "auto-benchmarks.json"].map(
+    file => readFile(DATA_DIR + "/" + file, "utf8").then(JSON.parse).catch(() => null)
+  ));
+  const benchmarks = { ...local, coding: { ...local?.coding } };
+  for (const [name,score] of Object.entries(catalog?.coding ?? {})) {
+    if (!Object.hasOwn(local?.coding ?? {},name)) benchmarks.coding[name] = { score, source: "Aider Polyglot" };
   }
   return rankModels(pool, events, { ...options, benchmarks });
 }
@@ -107,6 +108,15 @@ function continuityReason(body) {
   for (let i = messages.length - 1; i >= 0; i--) {
     const msg = messages[i];
     if (!msg || typeof msg !== "object") return "unknown";
+    // A completed client tool result can be re-sent as data on a proven
+    // preflight refusal. Never replay a pending invocation or hosted state.
+    const result = msg.role === "tool" && msg.tool_call_id && msg.content != null &&
+      !toolPart(msg) && !(Array.isArray(msg.content) && msg.content.some(toolPart)) ||
+      ["function_call_output","custom_tool_call_output"].includes(msg.type) && msg.call_id && msg.output != null ||
+      msg.role === "user" && !toolPart(msg) && Array.isArray(msg.content) &&
+      msg.content.some(p => p?.type === "tool_result" && p.tool_use_id && p.content != null) &&
+      msg.content.every(p => p?.type === "text" || (p?.type === "tool_result" && p.tool_use_id && p.content != null));
+    if (result && !msg.tool_calls && !msg.function_call) return "completed_tool";
     if (msg.role === "tool" || msg.role === "function" || msg.tool_call_id ||
         msg.tool_calls?.length || msg.function_call || toolPart(msg) ||
         (Array.isArray(msg.content) && msg.content.some(toolPart))) return "tool_exchange";
@@ -160,8 +170,9 @@ export async function dispatchAuto({
   const client = await clientId(request);
   const pinKey = sessionId && JSON.stringify([client, sessionId, policy]);
   const saved = pins.get(pinKey);
-  const pin = saved?.expires > Date.now() ? saved : null;
-  if (saved && !pin) pins.delete(pinKey);
+  const continuity = continuityReason(body);
+  if (saved?.expires <= Date.now()) pins.delete(pinKey);
+  const pin = policy === "best" && !continuity ? null : pins.get(pinKey);
   const needs = [...required];
   if (body.tools?.length) needs.push("tools");
   // Lower bound only. Do not presume an unknown window can accept a long input.
@@ -188,12 +199,13 @@ export async function dispatchAuto({
       { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
       { status: 503 },
     );
-  const continuity = continuityReason(body);
   // Hosted tool declarations protect ambiguous transport failures. A payment
   // refusal before generation on a fresh turn is safe to route elsewhere.
   const hosted = body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type));
   const continuation = Boolean(continuity || hosted);
-  const pick = !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
+  const completed = continuity === "completed_tool";
+  const canReduce = !continuity || completed;
+  const pick = policy !== "best" && !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
   const ordered = pick ? [pick.model, ...ranked] : ranked;
   const excluded = new Set();
   const attempts = [];
@@ -205,24 +217,46 @@ export async function dispatchAuto({
     seen.add(key);
     attempts.push(m);
   }
-  const maxAttempts = Math.min(attempts.length, continuity ? 1 : 3);
+  const maxAttempts = Math.min(attempts.length, canReduce ? 3 : 1);
+  const summary = m => ({
+    model: m.id, score: m.score, ranking: m.ranking, samples: m.samples, ms: m.ms, price: m.price,
+  });
+  const detail = { task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
+  for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
+  const started = Date.now();
+  const saveDecision = () => {
+    if (settings.autoLearning === false || request.signal?.aborted) return;
+    try {
+      db.run(`INSERT INTO auto_decisions(client,policy,at,detail) VALUES(?,?,?,?)
+        ON CONFLICT(client,policy) DO UPDATE SET at=excluded.at,detail=excluded.detail
+        WHERE excluded.at>=auto_decisions.at`, [client,policy,started,JSON.stringify(detail)]);
+    } catch { log.warn("AUTO", "Could not save decision"); }
+  };
+  // No model has received this request yet. A completed client result may
+  // go directly to the backup when the primary is still cooling down.
   const backup = async (reason) => {
     const blocked = request.signal?.aborted ? "aborted"
-      : continuity || (hosted && reason !== "payment_required") ? "continuation"
+      : continuation && !completed && reason !== "payment_required" ? "continuation"
       : contextMarker ? "context_requirement"
       : !onEmpty ? "no_combo"
       : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
     if (blocked) {
+      detail.blocked = blocked;
+      saveDecision();
       decision("skip_combo", { reason, blocked });
       return null;
     }
     decision("try_combo", { reason, excluded: excluded.size });
     const response = await onEmpty(excluded, decision, continuation);
+    detail.backup = { reason, status: response?.status, model: response?.headers.get("x-9router-model") };
+    saveDecision();
     decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
     return response;
   };
   if (!attempts.length) return (await backup("no_eligible_model")) ?? fail();
-  if (continuity && pin && attempts[0].id !== pin.id) {
+  if (continuity && !completed && pin && attempts[0].id !== pin.id) {
+    detail.blocked = "pinned_model_unavailable";
+    saveDecision();
     decision("stop", { reason: "pinned_model_unavailable" });
     return fail();
   }
@@ -237,7 +271,7 @@ export async function dispatchAuto({
     decision("attempt", { id, model: m.id, continuation, guard: continuity || (hosted ? "hosted_tools" : undefined) });
     let response;
     try {
-      response = await sendAttempt(send, m, request.signal, continuation, !continuity);
+      response = await sendAttempt(send, m, request.signal, continuation, canReduce);
     } catch (error) {
       decision("stop", { id, reason: request.signal?.aborted || error?.name === "AbortError" ? "aborted" : "dispatch_error" });
       throw error;
@@ -260,10 +294,12 @@ export async function dispatchAuto({
     const mode = index ? "failover" : pick?.mode ?? (pin?.id === m.id ? "pinned" : "exploit");
     const status = response.status;
     const ms = Date.now() - start;
+    detail.attempts.push({ ...summary(m), mode, status, guard: continuity });
+    saveDecision();
     const payment = status === 402;
     const retry = (payment || [429, 502, 503, 504].includes(status)) &&
       response.headers.get("x-should-retry") !== "false";
-    const protectedTurn = continuity || (hosted && !payment);
+    const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
         db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode) VALUES (?,?,?,?,?,?,?,?,?)", [

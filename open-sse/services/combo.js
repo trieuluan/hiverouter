@@ -1,3 +1,4 @@
+import { isPreflight } from "./creditRecovery.js";
 /**
  * Shared combo (model combo) handling with fallback support
  */
@@ -501,7 +502,7 @@ export async function handleComboChat({
     try {
       const result = defer ? await run(body, modelStr, defer) : await run(body, modelStr);
       if (result.headers?.get?.("x-should-retry") === "false" ||
-          (paymentOnly && result.status !== 402)) return result;
+          (paymentOnly && !isPreflight(result))) return result;
 
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
       // MALFORMED_FUNCTION_CALL) still return 200 and stream empty content, which would

@@ -1,4 +1,4 @@
-import { executeWithCredit } from "../services/creditRecovery.js";
+import { executeWithCredit, propagatePreflight } from "../services/creditRecovery.js";
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
 import { AntigravityInlineDataError } from "../translator/errors.js";
@@ -554,7 +554,9 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       log.errorLine(reqTag, "✗", `ERROR ${statusCode} · ${provider}/${model} · ${Date.now() - requestStartTime}ms${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
-    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+    const failure = createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
+    propagatePreflight(providerResponse, failure.response);
+    return failure;
   }
 
   // Claude OAuth and Codex observe their own responses after handling provider-specific retries.

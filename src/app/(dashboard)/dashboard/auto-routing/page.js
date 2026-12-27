@@ -226,8 +226,8 @@ export default function AutoRouting() {
     const signals = [
       r.pinned && t("Session pinned", "Giữ model của phiên"),
       r.history > 0 && t("Task history", "Lịch sử tác vụ") + " " + Math.round(r.history * 100) + "%",
-      r.benchmark != null && "Aider Polyglot " + (100 * r.benchmark).toFixed(1) + "%",
-      r.position &&
+      r.benchmark != null && r.benchmarkSource + " · " + r.benchmarkTask + " " + (100 * r.benchmark).toFixed(1) + "%",
+      r.benchmark == null && r.position &&
         (r.position === r.count
           ? t("Newest in family", "Mới nhất cùng dòng")
           : r.count - r.position + " " + t("newer versions", "phiên bản mới hơn")),
@@ -245,8 +245,8 @@ export default function AutoRouting() {
         </summary>
         <div className="mt-2 leading-5 max-w-sm">
           <p>{signals.slice(2).join(" · ")}</p>
-          {r.task === "coding" && r.benchmark == null && (
-            <p>{t("No matching coding benchmark", "Chưa có benchmark code khớp model")}</p>
+          {r.benchmark == null && (
+            <p>{t("No matching benchmark", "Chưa có benchmark khớp model")}</p>
           )}
           <dl className="grid grid-cols-[1fr_auto] gap-x-4 my-2 tabular-nums">
             {Object.entries({
@@ -275,12 +275,52 @@ export default function AutoRouting() {
           <p>
             {t("Ranking score", "Điểm xếp hạng")} {r.score.toFixed(3)} ·{" "}
             {data.policy === "best"
-              ? t("Lower price breaks ties", "Ưu tiên giá thấp khi bằng điểm")
+              ? t("Ties use evidence, then reliability", "Bằng điểm thì xét bằng chứng, sau đó đến độ tin cậy")
               : t("Price included", "Đã tính chi phí")}
           </p>
-          <p>{t("Equal scores and prices use model ID.", "Nếu bằng điểm và giá, xếp theo mã model.")}</p>
+          <p>{t("Final tie-break by model ID.", "Cuối cùng xếp theo mã model nếu vẫn bằng điểm.")}</p>
         </div>
       </details>
+    );
+  }
+  function lastDecision(d) {
+    if (!d) return null;
+    const modes = {
+      pinned: t("Kept for continuity", "Giữ model để tiếp tục phiên"),
+      failover: t("Fallback", "Chuyển dự phòng"),
+      exploit: t("Highest eligible rank", "Đứng đầu các model đủ điều kiện"),
+      discover: t("First trial", "Thử model mới"),
+      explore: t("Exploration", "Thăm dò"),
+      recheck: t("Reassessment", "Đánh giá lại"),
+    };
+    return (
+      <section className={card + " p-4 space-y-2 text-sm break-words"}>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-medium">{t("Last Auto decision", "Lần chọn Auto gần nhất")}</h2>
+          <span className={muted}>auto/{data.policy} · {d.task} · {new Date(d.at).toLocaleString()}</span>
+        </div>
+        {data.policy === "best" && <p className={muted}>
+          {t("Best ranks by quality. Price and latency do not affect the score. Active sessions can keep their model.",
+            "Best xếp theo chất lượng. Giá và độ trễ không tính vào điểm. Phiên đang dùng tool có thể giữ model cũ.")}
+        </p>}
+        {d.attempts.map(m => (
+          <div key={m.model} className="border-t border-border pt-2">
+            <span className="font-mono">{m.model}</span> · {modes[m.mode] ?? m.mode} · HTTP {m.status}
+            <p className={muted}>{t("Score", "Điểm")} {m.score.toFixed(3)} · {m.ranking.verified} {t("verified", "đã xác minh")}
+              {m.ranking.verified === 0 && m.ranking.benchmark == null && t(" · Estimated from capabilities and version", " · Ước tính từ khả năng và phiên bản")}
+            </p>
+            {explanation(m)}
+          </div>
+        ))}
+        {d.attempts.length === 0 && <p className={muted}>{t("No eligible Auto attempt", "Không có lượt Auto đủ điều kiện")}</p>}
+        {d.blocked && <p>{t("Backup skipped", "Bỏ qua dự phòng")} · {d.blocked}</p>}
+        {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
+        <details className={muted}>
+          <summary className="cursor-pointer">{t("Top candidates and exclusions", "Các ứng viên dẫn đầu và lý do loại")}</summary>
+          {d.alternatives.map(m => <p key={m.model}>{m.model} · {m.score.toFixed(3)}</p>)}
+          {Object.entries(d.excluded).map(([label, count]) => <p key={label}>{reason(label)} · {count}</p>)}
+        </details>
+      </section>
     );
   }
   const quality = (m) => (m.quality == null ? "—" : Math.round(m.quality * 100) + "%");
@@ -486,8 +526,8 @@ export default function AutoRouting() {
                 {toggle("autoExploration", t("Explore comparable models", "Khám phá model tương đương"))}
                 <p className={muted}>
                   {!data.autoLearning ? t("Enable local recording to explore.", "Bật ghi lịch sử để khám phá.") :
-                    t("Only at the start of a task. The rate falls as verified results accumulate. No extra requests.",
-                      "Chỉ thử khi bắt đầu tác vụ. Tỷ lệ giảm khi có thêm kết quả xác minh. Không gửi thêm yêu cầu.")}
+                    t("Except auto/best. Only at the start of a task. The rate falls as verified results accumulate. No extra requests.",
+                      "Trừ auto/best. Chỉ thử khi bắt đầu tác vụ. Tỷ lệ giảm khi có thêm kết quả xác minh. Không gửi thêm yêu cầu.")}
                 </p>
                 {explorationInput("autoExplorePercent", t("Initial exploration rate", "Tỷ lệ khám phá ban đầu"))}
                 {explorationInput("autoDiscoverPercent", t("Share of exploration reserved for new models", "Phần khám phá dành cho model mới"))}
@@ -540,6 +580,7 @@ export default function AutoRouting() {
               </form>
             </div>
           </details>
+          {lastDecision(data.decision)}
           <section aria-busy={loading} className={card + " overflow-hidden"}>
             <div className="flex flex-wrap items-center justify-between gap-3 p-3">
               <h2 className="font-medium">

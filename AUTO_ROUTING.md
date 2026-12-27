@@ -15,7 +15,7 @@ client key, session, context size and tools.
 | `auto/balanced` or `auto` | Balance response time, errors, cost and verified results |
 | `auto/fast` | Increase the weight of response time |
 | `auto/economy` | Increase the weight of known prices |
-| `auto/best` | Increase the weight of verified quality |
+| `auto/best` | Rank by estimated quality and verified results, without exploration |
 | `auto/free` | Require zero rates and a recognized free model |
 | `auto/local` | Restrict to the default local Ollama configuration and exclude cloud models |
 
@@ -24,8 +24,12 @@ for one million tokens each. An unknown rate fails this filter. The ceiling
 does not limit total spend. Auto tries up to three distinct eligible models before
 output on HTTP 429, 502, 503, 504 or a connection failure. A recorded
 transport failure puts that model on cooldown for 60 seconds for the same
-client. An active tool exchange or a provider-managed continuation uses
-one candidate. A new user message after previous tool turns can switch
+client. A pending tool invocation or a provider-managed continuation uses
+one candidate. A completed client tool result may be forwarded again only
+after a 402 explicitly rejects the output budget before generation. The
+router can reduce the output once per attempted model, respecting minimums,
+reasoning budgets, cancellation and provider retry controls. If no model
+is eligible at dispatch, a completed result can go straight to a backup. A new user message after previous tool turns can switch
 models. Once text or a tool call starts streaming, Auto never retries. Session preferences expire after 30 minutes in memory.
 
 ## Independent learning
@@ -84,7 +88,7 @@ The combo skips endpoints already tried by Auto on this request.
 
 Check `combo_fallback` on each Auto entry from `/v1/models`. A price cap,
 Local and Free prevent using an unconstrained combo. The router also skips
-fallback for 1M-marked requests, active tool results, hosted tools, response continuations and
+fallback for 1M-marked requests, pending tool calls, provider-managed response continuations and
 aborted requests. Disabling Auto disables these routes. Plain combos are
 unchanged. HiveDeck remembers the previous combo for each role independently.
 
@@ -109,4 +113,24 @@ is kept in auto-aider.json in the data directory.
 The estimate carries the weight of four verified outcomes. Recent verified
 results for that task gradually take precedence. The quality field stays
 empty until a verdict exists. Expand Why in any eligible row to inspect
-the score components. Lower known prices break ties, then model IDs.
+the score components. Best resolves ties by verified evidence, benchmark
+availability, reliability and model ID. Other policies break ties by price
+and model ID. With learning enabled, the dashboard shows the last decision
+for each policy, including the task, attempts, top candidates, exclusions
+and backup outcome. Each key retains one snapshot per policy, without prompts.
+
+## Local task benchmarks
+
+Run `PORT=<local-port> node scripts/benchmark-auto.mjs <provider/model> ...`
+from the checkout. Set HIVEROUTER_API_KEY through the environment when
+needed. Each explicit model receives one potentially billable request with
+15 synthetic questions. The five groups cover coding, review, planning,
+reasoning and general knowledge. These small probes are indicative only.
+Truncated responses are discarded. BENCHMARK_MAX_TOKENS controls the cap.
+
+The router reads auto-benchmarks.json from DATA_DIR on each ranking.
+Each task maps exact model IDs to scores from zero to one, or objects with
+score and source. Local entries override matching catalog IDs. A general
+measurement is used when the task has none. With no measurements the
+router uses capability and family estimates. Probes never count as user
+verdicts and do not run during normal requests.

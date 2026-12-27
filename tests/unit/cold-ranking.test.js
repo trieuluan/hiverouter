@@ -69,13 +69,13 @@ it("does not compare unrelated product lines or treat model size as a version", 
   expect(rankModels(models, [], best).map((m) => m.ranking.position)).toEqual([2, null, null, null, 1]);
 });
 
-it("uses price before id for equal estimates and respects the price ceiling", () => {
+it("ignores price as a Best tie-break but respects the ceiling", () => {
   const models = [
     { id: "aaa", price: null },
     { id: "bbb", price: 30 },
     { id: "zzz", price: 24 },
   ];
-  expect(rankModels(models, [], best).map((m) => m.id)).toEqual(["zzz", "bbb", "aaa"]);
+  expect(rankModels(models, [], best).map((m) => m.id)).toEqual(["aaa", "bbb", "zzz"]);
   expect(rankModels(models, [], { ...best, maxPrice: 10 }).every((m) => m.reason === "Price limit")).toBe(
     true,
   );
@@ -87,4 +87,22 @@ it("explains the actual score components under every policy", () => {
       expect(Object.values(m.ranking.points).reduce((s, n) => s + n, 0)).toBe(m.score);
     }
   }
+});
+
+it.each(["planning","review","coding","reasoning"])("uses %s then general measurements over speed and price",task=>{
+  const models=[{id:"fast",price:0},{id:"accurate",price:50}];
+  const benchmarks={general:{fast:0.72,accurate:0.2},[task]:{accurate:{score:0.95,source:"sample"}}};
+  const events=[{model:"fast",ok:true,ms:1,at:1},{model:"accurate",ok:true,ms:90000,at:1}];
+  const ranked=rankModels(models,events,{...best,task,benchmarks});
+  expect(ranked[0].id).toBe("accurate");
+  expect(ranked[0].ranking).toMatchObject({benchmarkTask:task,benchmarkSource:"sample"});
+  expect(ranked[1].ranking.benchmarkTask).toBe("general");
+});
+
+it("preserves the original task across a tool result", () => {
+  expect(requestTask({messages:[
+    {role:"user",content:"Review the change"},
+    {role:"assistant",content:[{type:"tool_use"}]},
+    {role:"user",content:[{type:"tool_result",content:"plan"}]},
+  ]})).toBe("review");
 });

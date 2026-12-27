@@ -1,7 +1,7 @@
 import { explorationOptions } from "@/sse/services/exploration.js";
 import { tasks } from "@/sse/services/coldRanking.js";
 import { getKeyAccessContext } from "@/sse/services/keyAccess.js";
-import { candidates, clientId } from "@/sse/services/autoRouting.js";
+import { candidates, clientId, store } from "@/sse/services/autoRouting.js";
 import { autoPolicy } from "@/sse/services/autoPolicy.js";
 import { getSettings } from "@/lib/localDb";
 export async function GET(request) {
@@ -16,7 +16,17 @@ export async function GET(request) {
     await getKeyAccessContext(request),
     client,
   );
+  const db = await store();
+  // Dashboard admins can inspect the latest local decision. A key-scoped
+  // preview may only see its own route. No request text or key is stored.
+  const saved =
+    settings.autoLearning === false
+      ? null
+      : client
+        ? db.get("SELECT at,detail FROM auto_decisions WHERE client=? AND policy=?", [client, policy])
+        : db.get("SELECT at,detail FROM auto_decisions WHERE policy=? ORDER BY at DESC LIMIT 1", [policy]);
   return Response.json({
+    decision: saved ? { at: saved.at, ...JSON.parse(saved.detail) } : null,
     task,
     rows: rows.map(({ id, samples, ms, price, reason, quality, ranking }) => ({
       id,
