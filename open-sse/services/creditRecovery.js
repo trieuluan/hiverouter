@@ -7,6 +7,23 @@ const limits = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 // Do not trust a downstream status code alone. Only mark an explicit
 // pre-generation budget rejection, and never forward this marker over HTTP.
 const refused = new WeakSet();
+const inflight = new WeakMap();
+export const budgetReset = response => inflight.get(response);
+
+// Prefer the HTTP header. Some gateways only include it in structured metadata.
+function retryTime(response, detail) {
+  const headers = detail.metadata?.headers ?? {};
+  const hint = Object.entries(headers).find(([key]) => key.toLowerCase() === "retry-after")?.[1];
+  const now = Date.now();
+  for (const value of [response.headers.get("retry-after"), hint]) {
+    if (typeof value !== "string" && typeof value !== "number") continue;
+    const raw = String(value).trim();
+    const at = /^\d+$/.test(raw) ? now + Number(raw) * 1000 :
+      /GMT$/i.test(raw) ? Date.parse(raw) : NaN;
+    if (Number.isSafeInteger(at) && at <= 8.64e15) return Math.max(now, at);
+  }
+  return 0;
+}
 const exhausted = new WeakSet();
 export const isExhausted = (response) => exhausted.has(response);
 
@@ -24,6 +41,7 @@ function quotaDenied(error) {
 }
 export const isPreflight = (response) => refused.has(response);
 export function propagatePreflight(upstream, response) {
+  if (inflight.has(upstream)) inflight.set(response, inflight.get(upstream));
   if (exhausted.has(upstream)) exhausted.add(response);
   if (refused.has(upstream)) refused.add(response);
 }
@@ -51,6 +69,14 @@ export async function inspectCreditDenial(response, body) {
     .clone()
     .json()
     .catch(() => null);
+  const detail = error?.error ?? error;
+  if (detail?.metadata?.reason === "in_flight_budget_exhausted") {
+    // No retries for partial generations or mixed result/error envelopes.
+    if ([error, detail].some(part => ["choices","output","usage","content","tool_calls","delta"].some(k => part[k] != null))) return null;
+    refused.add(response);
+    inflight.set(response, retryTime(response, detail));
+    return null;
+  }
   if (quotaDenied(error)) {
     exhausted.add(response);
     refused.add(response);

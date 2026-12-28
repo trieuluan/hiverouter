@@ -1,5 +1,5 @@
-import { isExhausted } from "open-sse/services/creditRecovery.js";
-import { quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
+import { budgetReset, isExhausted } from "open-sse/services/creditRecovery.js";
+import { budgetUntil, pauseProvider, quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
 import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import "open-sse/index.js";
@@ -215,7 +215,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   // failed Auto endpoint under a different name. Nested combos inherit the set.
   if (context.excluded?.size) {
     const resolved = await Promise.all(members.map(m => getModelInfo(m)));
-    members = members.filter((_, i) => !context.excluded.has(resolved[i].provider + "/" + resolved[i].model));
+    members = members.filter((_, i) => !budgetUntil(resolved[i].provider) && !context.excluded.has(resolved[i].provider + "/" + resolved[i].model));
     if (!members.length && !context.path) return null;
   }
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
@@ -317,7 +317,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   }
 
   const { provider, model } = modelInfo;
-  if (context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
+  if ((context.excluded && budgetUntil(provider)) || context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
     return errorResponse(503, "Route unavailable");
   }
 
@@ -458,6 +458,11 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         provider, model, (...args) => getPricingForModel(...args), meterId);
     }
 
+    const reset = budgetReset(result.response);
+    if (reset !== undefined) {
+      pauseProvider(provider, reset);
+      return result.response;
+    }
     if (isExhausted(result.response)) {
       // Avoid a same-account retry even if the ordinary 429 handler rotates accounts.
       await updateProviderConnection(credentials.connectionId, { [quotaKey(model)]: quotaReset(result) })

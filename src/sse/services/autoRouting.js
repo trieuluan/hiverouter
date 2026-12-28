@@ -1,6 +1,6 @@
 import { capacity } from "./backgroundQuota.js";
-import { quotaBlocked } from "./autoQuota.js";
-import { isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
+import { budgetUntil, pauseProvider, quotaBlocked } from "./autoQuota.js";
+import { budgetReset, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask, taskInput } from "./coldRanking.js";
@@ -77,13 +77,13 @@ export async function clientId(request) {
   return record?.isActive === false ? "" : record?.id || "";
 }
 
-export async function candidates(options, access, client, unavailable = null) {
+export async function candidates(options, access, client, unavailable = null, paused = null) {
   const db = await store();
   // Only the dashboard passes null. An empty client is the unkeyed bucket.
   const events = db.all(
     `SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts
      WHERE (? IS NULL OR client=?) AND (? IS NULL OR role=?)
-     ORDER BY at DESC LIMIT 2000`,
+     AND mode IS NOT 'in_flight_budget_exhausted' ORDER BY at DESC LIMIT 2000`,
     [client, client, options.role ?? null, options.role ?? null],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
@@ -102,6 +102,12 @@ export async function candidates(options, access, client, unavailable = null) {
     const accounts = connections.filter((c) => c.provider === provider);
     if (!accounts.length || !model || model !== m.id.slice(m.id.indexOf("/") + 1)) continue;
     if (await enforceKeyAccessResolved(access, m.id, provider, model)) continue;
+    const until = budgetUntil(provider);
+    if (until) {
+      paused?.set(provider, until);
+      unavailable?.add(provider + "/" + model);
+      continue;
+    }
     if (accounts.every(c => quotaBlocked(c, model) || isModelLockActive(c, model))) {
       unavailable?.add(provider + "/" + model);
       continue;
@@ -239,6 +245,24 @@ async function sendAttempt(send, model, signal, continuation, creditRecovery) {
   }
 }
 
+// Forward only the structured reason and wait time, even when an adapter
+// wrapped the original failure as a text message.
+function budgetError(until, status = 402, headers = new Headers()) {
+  const reason = "in_flight_budget_exhausted";
+  const metadata = { reason };
+  if (until) {
+    const delay = String(Math.max(0, Math.ceil((until - Date.now()) / 1000)));
+    headers.set("Retry-After", delay);
+    metadata.headers = { "Retry-After": delay };
+  }
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  headers.set("content-type", "application/json");
+  return Response.json({
+    error: { code: reason, message: "Provider budget temporarily reserved", metadata },
+  }, { status, headers });
+}
+
 export async function dispatchAuto({
   request,
   body,
@@ -276,6 +300,7 @@ export async function dispatchAuto({
     Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
   const excluded = new Set();
   const background = request.headers.get("x-hiverouter-background") === "benchmark";
+  const paused = new Map();
   const ranked = await candidates(
     {
       policy,
@@ -290,6 +315,7 @@ export async function dispatchAuto({
     access,
     client,
     excluded,
+    paused,
   );
   const db = await store();
   const fail = () =>
@@ -320,6 +346,7 @@ export async function dispatchAuto({
   });
   const detail = { role, task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
+  if (paused.size) detail.paused = Object.fromEntries(paused);
   let fallbackReason;
   const started = Date.now();
   const saveDecision = () => {
@@ -361,7 +388,13 @@ export async function dispatchAuto({
     headers.set("x-hiverouter-fallback-reason", fallbackReason || reason);
     return new Response(response.body, { status: response.status, headers });
   };
-  if (!attempts.length) return (await backup("no_eligible_model")) ?? fail();
+  if (!attempts.length) {
+    const reason = paused.size ? "in_flight_budget_exhausted" : "no_eligible_model";
+    const result = await backup(reason);
+    if (result) return result;
+    if (!paused.size) return fail();
+    return budgetError(Math.min(...paused.values()));
+  }
   if (continuity && !completed && pin && attempts[0].id !== pin.id) {
     detail.blocked = "pinned_model_unavailable";
     saveDecision();
@@ -406,17 +439,29 @@ export async function dispatchAuto({
     const mode = index ? "failover" : pick?.mode ?? (pin?.id === m.id ? "pinned" : "exploit");
     const status = response.status;
     const ms = Date.now() - start;
+    const reset = budgetReset(response);
+    const temporary = reset !== undefined;
+    if (temporary) {
+      pauseProvider(m.provider, reset);
+      for (const candidate of attempts) {
+        if (candidate.provider === m.provider) excluded.add(candidate.provider + "/" + candidate.model);
+      }
+      // Keep the original attempt budget, but spend it only on independent providers.
+      for (let j = attempts.length - 1; j > index; j--) {
+        if (attempts[j].provider === m.provider) attempts.splice(j, 1);
+      }
+    }
     const exhausted = isExhausted(response);
-    const payment = status === 402 || exhausted;
+    const payment = temporary || status === 402 || exhausted;
     const unsupported = await unsupportedModel(response);
-    const reason = unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
+    const reason = temporary ? "in_flight_budget_exhausted" : unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
       : status === 429 ? "rate_limit" : "unavailable";
-    const retry = unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
+    const retry = temporary || unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
       response.headers.get("x-should-retry") !== "false");
     const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
     const advance = retry && !request.signal?.aborted && !protectedTurn;
     if (advance) fallbackReason = reason;
-    detail.attempts.push({ ...summary(m), mode, status, guard: continuity,
+    detail.attempts.push({ ...summary(m), mode, status, guard: continuity, retryAt: reset || undefined,
       reason: !response.ok && retry ? reason : undefined,
       blocked: !response.ok && protectedTurn ? "continuation" : undefined });
     saveDecision();
@@ -431,7 +476,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          exhausted ? "credits_exhausted" : mode,
+          temporary ? reason : exhausted ? "credits_exhausted" : mode,
           role,
         ]);
         db.run(
@@ -448,7 +493,7 @@ export async function dispatchAuto({
     }
     if (advance) {
       excluded.add(m.provider + "/" + m.model);
-      if (index + 1 === maxAttempts) {
+      if (index + 1 >= Math.min(maxAttempts, attempts.length)) {
         const result = await backup(payment ? reason : "attempts_exhausted");
         if (result) {
           await response.body?.cancel().catch(() => {});
@@ -470,10 +515,14 @@ export async function dispatchAuto({
       pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
     }
     const headers = new Headers(response.headers);
-    if (fallbackReason) headers.set("x-hiverouter-fallback-reason", fallbackReason);
+    if (fallbackReason && response.ok) headers.set("x-hiverouter-fallback-reason", fallbackReason);
     headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);
     headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + m.model);
+    if (temporary) {
+      await response.body?.cancel().catch(() => {});
+      return budgetError(reset, status, headers);
+    }
     return new Response(response.body, { headers, status });
   }
   return fail();

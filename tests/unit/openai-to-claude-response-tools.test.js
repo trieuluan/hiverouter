@@ -59,3 +59,13 @@ describe("openaiToClaudeResponse tool argument sanitization", () => {
     });
   });
 });
+
+it("does not replay a tool block or message_stop on a repeated finish trailer", () => {
+  const state = createState();
+  const chunk = { choices: [{ delta: { tool_calls: [
+    { index: 0, id: "call", function: { name: "read", arguments: "{}" } }
+  ] }, finish_reason: "tool_calls" }] };
+  const events = openaiToClaudeResponse(chunk, state);
+  expect(events.filter(e => e.type === "message_stop")).toHaveLength(1);
+  expect(openaiToClaudeResponse(chunk, state)).toBeNull();
+});

@@ -17,7 +17,7 @@ export function rankModels(
   const priors = coldPriors(pool, task, benchmarks);
   const stats = new Map();
   for (const e of events) {
-    if (e.mode === "credits_exhausted") continue; // Account availability is tracked separately.
+    if (e.mode === "credits_exhausted" || e.mode === "in_flight_budget_exhausted") continue; // Account availability is tracked separately.
     const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
     // Payment rejection is specific to the available budget, not model quality.
     if (e.status === 402 || e.status === 429) s.until = Math.max(s.until, e.at + 60000);

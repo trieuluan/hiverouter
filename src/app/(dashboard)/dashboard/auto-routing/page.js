@@ -307,16 +307,21 @@ export default function AutoRouting() {
           {t("Best ranks by quality. Price and latency do not affect the score. Active sessions can keep their model.",
             "Best xếp theo chất lượng. Giá và độ trễ không tính vào điểm. Phiên đang dùng tool có thể giữ model cũ.")}
         </p>}
+        {Object.entries(d.paused ?? {}).map(([provider, until]) => <p key={provider} className="text-amber-600">
+          {provider} · {t("Budget reserved until", "Ngân sách tạm giữ đến")} {new Date(until).toLocaleTimeString()}
+        </p>)}
         {d.attempts.map(m => (
           <div key={m.model} className="border-t border-border pt-2">
             <span className="font-mono">{m.model}</span> · {modes[m.mode] ?? m.mode} · HTTP {m.status}
             {m.reason && <p className="text-amber-600">
               {m.blocked ? t("Continuation protected", "Giữ nguyên lượt đang chạy") : t("Fallback", "Chuyển dự phòng")} · {({
+                in_flight_budget_exhausted: t("Budget reserved by active requests", "Các yêu cầu đang chạy đã giữ ngân sách"),
                 credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"),
                 payment_required: t("Credit limit", "Vượt ngân sách"),
                 rate_limit: t("Rate limited", "Giới hạn tốc độ"),
                 unavailable: t("Service unavailable", "Dịch vụ gián đoạn"),
               })[m.reason] ?? m.reason}
+              {m.retryAt && <> · {t("Retry after", "Thử lại sau")} {new Date(m.retryAt).toLocaleTimeString()}</>}
             </p>}
             <p className={muted}>{t("Score", "Điểm")} {m.score.toFixed(3)} · {m.ranking.verified} {t("verified", "đã xác minh")}
               {m.ranking.verified === 0 && m.ranking.benchmark == null && t(" · Estimated from capabilities and version", " · Ước tính từ khả năng và phiên bản")}
@@ -326,7 +331,7 @@ export default function AutoRouting() {
         ))}
         {d.attempts.length === 0 && <p className={muted}>{t("No eligible Auto attempt", "Không có lượt Auto đủ điều kiện")}</p>}
         {d.blocked && <p>{t("Backup skipped", "Bỏ qua dự phòng")} · {d.blocked}</p>}
-        {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"), payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
+        {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({in_flight_budget_exhausted:t("Budget reserved", "Ngân sách tạm giữ"),credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"), payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
         <details className={muted}>
           <summary className="cursor-pointer">{t("Top candidates and exclusions", "Các ứng viên dẫn đầu và lý do loại")}</summary>
           {d.alternatives.map(m => <p key={m.model}>{m.model} · {m.score.toFixed(3)}</p>)}

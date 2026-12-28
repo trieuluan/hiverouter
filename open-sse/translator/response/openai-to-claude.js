@@ -70,7 +70,8 @@ function stopTextBlock(state, results) {
 
 // Convert OpenAI stream chunk to Claude format
 export function openaiToClaudeResponse(chunk, state) {
-  if (!chunk || !chunk.choices?.[0]) return null;
+  // Gate trailers that repeat finish_reason after a completed tool or text block.
+  if (state.claudeMessageStopped || !chunk || !chunk.choices?.[0]) return null;
 
   const results = [];
   const choice = chunk.choices[0];
@@ -255,6 +256,7 @@ export function openaiToClaudeResponse(chunk, state) {
       delta: { stop_reason: convertFinishReason(choice.finish_reason) },
       usage: finalUsage
     });
+    state.claudeMessageStopped = true;
     results.push({ type: "message_stop" });
   }
 

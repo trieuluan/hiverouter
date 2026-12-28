@@ -29,3 +29,16 @@ export function recoveredQuota(connection, usage) {
   }
   return patch;
 }
+
+// Auto and its backup combos share the upstream provider budget across routes.
+// Next can load the dashboard and inference handlers in different bundles.
+const budgets = globalThis[Symbol.for("hiverouter.providerBudgets")] ??= new Map();
+export function budgetUntil(provider, now = Date.now()) {
+  const until = budgets.get(provider);
+  if (until > now) return until;
+  budgets.delete(provider);
+  return 0;
+}
+export function pauseProvider(provider, until) {
+  if (until > Date.now()) budgets.set(provider, Math.max(budgetUntil(provider), until));
+}

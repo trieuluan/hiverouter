@@ -519,3 +519,59 @@ it.each([
   expect(send).toHaveBeenCalledTimes(calls);
   expect((await result.json()).error.message).toBe(message);
 });
+
+async function temporaryBudget(headers = {}, extra = {}, status = 402) {
+  const response = Response.json({ ...extra, error: {code:status,metadata:{
+    reason:"in_flight_budget_exhausted",headers:{"Retry-After":"120"}
+  }}}, {status,headers});
+  return (await executeWithCredit(async()=>({response}),{body:{}})).response;
+}
+it.each([402,429])("respects provider-wide temporary budget %i without penalising models",async status=>{
+  vi.useFakeTimers({toFake:["Date"]});
+  try {
+    ctx.more=true;
+    const send=vi.fn().mockResolvedValueOnce(await temporaryBudget({"Retry-After":"7"},{},status)).mockResolvedValueOnce(new Response("ok"));
+    const body={input:[{type:"function_call",call_id:"a"},{type:"function_call_output",call_id:"a",output:"finished"}]};
+    const response=await route(send,body);
+    expect(response.headers.get("x-hiverouter-fallback-reason")).toBe("in_flight_budget_exhausted");
+    expect(send.mock.calls.map(([m])=>m.provider)).toEqual(["test","vendor"]);
+    expect((await candidates({},null,"two")).some(m=>m.provider==="test")).toBe(false);
+    const blocked=await run(vi.fn(),["test/a"]);
+    expect(blocked.headers.get("retry-after")).toBe("7");
+    vi.advanceTimersByTime(7000);
+    expect((await candidates({},null,"one")).find(m=>m.id==="test/a").samples).toBe(0);
+  } finally {vi.useRealTimers();}
+});
+it("honours metadata and prevents switching a stateful turn",async()=>{
+  const {budgetReset,propagatePreflight,isPreflight}=await import("../../open-sse/services/creditRecovery.js");
+  const denial=await temporaryBudget();
+  const wrapped=Response.json({}, {status:402});
+  propagatePreflight(denial,wrapped);
+  expect(budgetReset(wrapped)-Date.now()).toBeGreaterThan(118000);
+  expect(isPreflight(await temporaryBudget({},{usage:{}}))).toBe(false);
+  const send=vi.fn(async()=>wrapped);
+  expect((await route(send,{previous_response_id:"state"})).status).toBe(402);
+  expect(send).toHaveBeenCalledTimes(1);
+  const {budgetUntil}=await import("../../src/sse/services/autoQuota.js");
+  budgetUntil("test",Infinity);
+});
+
+it("preserves an HTTP-date wait hint on an unsafe tool turn without exposing upstream data", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const { budgetUntil } = await import("../../src/sse/services/autoQuota.js");
+  try {
+    vi.setSystemTime(new Date("2026-01-01T00:00:00Z"));
+    const denial = await temporaryBudget({ "Retry-After": new Date(Date.now() + 31000).toUTCString() }, { user_id: "private" }, 429);
+    const send = vi.fn(async () => denial);
+    const result = await route(send, { input: [{ type: "function_call", call_id: "pending" }] });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe(429);
+    expect(result.headers.get("retry-after")).toBe("31");
+    const payload = await result.json();
+    expect(payload.error.metadata.headers["Retry-After"]).toBe("31");
+    expect(JSON.stringify(payload)).not.toContain("private");
+  } finally {
+    budgetUntil("test", Infinity);
+    vi.useRealTimers();
+  }
+});

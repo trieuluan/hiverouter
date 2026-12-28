@@ -266,7 +266,12 @@ describe("openaiToClaudeResponse", () => {
       }]
     };
 
-    const result = openaiToClaudeResponse(chunk, state);
+    // Arguments can span multiple chunks. Only the finish event flushes the buffer.
+    const first = openaiToClaudeResponse(chunk, state);
+    expect(first.some(event => event.delta?.type === "input_json_delta")).toBe(false);
+    const result = openaiToClaudeResponse({
+      choices: [{ delta: {}, finish_reason: "tool_calls" }]
+    }, state);
     const inputDelta = result.find(event => event.delta?.type === "input_json_delta");
 
     expect(inputDelta).toBeDefined();
