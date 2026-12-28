@@ -32,7 +32,12 @@ export async function store() {
   if (!db.all("PRAGMA table_info(auto_attempts)").some((column) => column.name === "mode")) {
     db.run("ALTER TABLE auto_attempts ADD COLUMN mode TEXT NOT NULL DEFAULT 'exploit'");
   }
+  if (!db.all("PRAGMA table_info(auto_attempts)").some(c => c.name === "role")) {
+    db.run("ALTER TABLE auto_attempts ADD COLUMN role TEXT NOT NULL DEFAULT 'unknown'");
+  }
   db.run("CREATE TABLE IF NOT EXISTS auto_decisions (client TEXT, policy TEXT, at INTEGER, detail TEXT, PRIMARY KEY(client,policy))");
+  db.run(`CREATE TABLE IF NOT EXISTS auto_role_decisions (
+    client TEXT, policy TEXT, role TEXT, at INTEGER, detail TEXT, PRIMARY KEY(client,policy,role))`);
   initialized.add(db);
   return db;
 }
@@ -45,9 +50,12 @@ export async function clientId(request) {
 
 export async function candidates(options, access, client, unavailable = null) {
   const db = await store();
+  // Only the dashboard passes null. An empty client is the unkeyed bucket.
   const events = db.all(
-    "SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
-    [client],
+    `SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts
+     WHERE (? IS NULL OR client=?) AND (? IS NULL OR role=?)
+     ORDER BY at DESC LIMIT 2000`,
+    [client, client, options.role ?? null, options.role ?? null],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
   const models = await buildModelsList(["llm"], {
@@ -209,7 +217,9 @@ export async function dispatchAuto({
     log.info("AUTO", JSON.stringify({ trace, policy, action, ...fields }));
   decision("start");
   const client = await clientId(request);
-  const pinKey = sessionId && JSON.stringify([client, sessionId, policy]);
+  const label = client && request.headers.get("x-hiverouter-role");
+  const role = ["captain", "crew"].includes(label) ? label : "unknown";
+  const pinKey = sessionId && JSON.stringify([client, sessionId, policy, role]);
   const saved = pins.get(pinKey);
   const continuity = continuityReason(body);
   if (saved?.expires <= Date.now()) pins.delete(pinKey);
@@ -227,6 +237,7 @@ export async function dispatchAuto({
     {
       policy,
       needs,
+      role,
       task,
       sticky: pin?.id ?? null,
       minContext: contextMarker ? 1000000 : budget,
@@ -263,13 +274,19 @@ export async function dispatchAuto({
   const summary = m => ({
     model: m.id, score: m.score, ranking: m.ranking, samples: m.samples, ms: m.ms, price: m.price,
   });
-  const detail = { task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
+  const detail = { role, task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
   let fallbackReason;
   const started = Date.now();
   const saveDecision = () => {
     if (settings.autoLearning === false || request.signal?.aborted) return;
     try {
+      if (role !== "unknown") {
+        db.run(`INSERT INTO auto_role_decisions(client,policy,role,at,detail) VALUES(?,?,?,?,?)
+          ON CONFLICT(client,policy,role) DO UPDATE SET at=excluded.at,detail=excluded.detail
+          WHERE excluded.at>=auto_role_decisions.at`, [client,policy,role,started,JSON.stringify(detail)]);
+        return;
+      }
       db.run(`INSERT INTO auto_decisions(client,policy,at,detail) VALUES(?,?,?,?)
         ON CONFLICT(client,policy) DO UPDATE SET at=excluded.at,detail=excluded.detail
         WHERE excluded.at>=auto_decisions.at`, [client,policy,started,JSON.stringify(detail)]);
@@ -356,7 +373,7 @@ export async function dispatchAuto({
     saveDecision();
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
-        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode) VALUES (?,?,?,?,?,?,?,?,?)", [
+        db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode,role) VALUES (?,?,?,?,?,?,?,?,?,?)", [
           id,
           client,
           m.id,
@@ -366,6 +383,7 @@ export async function dispatchAuto({
           Number(response.ok),
           task,
           exhausted ? "credits_exhausted" : mode,
+          role,
         ]);
         db.run(
           "DELETE FROM auto_attempts WHERE rowid <= (SELECT rowid FROM auto_attempts ORDER BY rowid DESC LIMIT 1 OFFSET 10000)",

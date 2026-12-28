@@ -49,6 +49,11 @@ models. Once text or a tool call starts streaming, Auto never retries. Session p
 
 With recording enabled, SQLite keeps up to 10,000 Auto attempt rows. Ranking
 uses up to 2,000 recent attempts per API key identity with a one-day half-life.
+Within each key, Captain, Crew and unlabelled traffic learn separately.
+The dashboard initially combines the latest 2,000 attempts across all keys,
+including keyless calls. Select a key and role to preview their history.
+Samples count calls across tasks. Verified quality follows the selected task.
+API clients supplying credentials can only read their own history.
 Keyless traffic shares a bucket. Recorded response time includes initial stream
 inspection. Transport success alone leaves task quality unknown. Turning off
 recording stops new samples and feedback. Existing samples can still affect
@@ -86,6 +91,9 @@ x-hiverouter-request-id, one stable event UUID and increasing integer revisions.
 A verdict of unknown withdraws the quality signal. The endpoint rejects extra
 fields. HiveDeck attributes a verified execution once, using the first Auto
 receipt when all successful inference turns identify the same model and port.
+HiveDeck supplies the x-hiverouter-role header and the matching optional role
+field in feedback. A completed Captain turn sends an unknown verdict until
+a validated review acceptance exists. Reopening withdraws that signal.
 Mixed or unattributable executions are skipped. No prompts, code, logs or task descriptions are needed.
 
 ## Optional backup combo

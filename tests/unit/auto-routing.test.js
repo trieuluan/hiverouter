@@ -4,7 +4,8 @@ import { beforeEach, expect, it, vi } from "vitest";
 const ctx = vi.hoisted(() => ({}));
 vi.mock("@/lib/db/driver.js", () => ({ getAdapter: async () => ctx.db }));
 vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({
-  getApiKeyByKey: async (key) => ({ id: key, isActive: true }),
+  getApiKeyByKey: async (key) => ({ id: key, isActive: key !== "invalid" }),
+  getApiKeys: async () => ["one", "two"].map(id => ({id, name: id, key: "hidden-value"})),
 }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ autoRouting: true, autoFeedback: true }),
@@ -27,12 +28,15 @@ vi.mock("@/app/api/v1/models/route.js", () => ({
 }));
 vi.mock("../../src/sse/services/keyAccess.js", () => ({
   enforceKeyAccessResolved: async (access, id) => access && !access.includes(id),
+  getKeyAccessContext: async () => null,
+  accessForRecord: async () => ["test/a"],
   extractClientApiKey: (r) => r.headers.get("x-api-key"),
 }));
 vi.mock("../../src/sse/services/model.js", () => ({
   getModelInfo: async (id) => ({ provider: id.split("/")[0], model: id.split("/")[1] }),
 }));
 import { dispatchAuto, candidates, store } from "../../src/sse/services/autoRouting.js";
+import { GET } from "../../src/app/api/routing/route.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
   ctx.accounts = null;
@@ -145,7 +149,7 @@ it("upgrades old Auto attempts and preserves existing verified outcomes", async 
   ctx.db.run("INSERT INTO auto_attempts VALUES ('old','pass')");
   await store();
   await store();
-  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({ id: "old", verdict: "pass", task: "general", mode: "exploit" });
+  expect(ctx.db.get("SELECT * FROM auto_attempts")).toEqual({ id: "old", verdict: "pass", task: "general", mode: "exploit", role: "unknown" });
 });
 
 function route(send, body, onEmpty, extra = {}) {
@@ -453,4 +457,40 @@ it("keeps another account eligible and re-admits a restored pair", async () => {
   ctx.accounts.pop();
   ctx.accounts[0].autoQuota_a = null;
   expect(await rows()).toContain("test/a");
+});
+
+it("separates key and role histories, including corrections and unkeyed traffic", async () => {
+  const call = async (key, role) => dispatchAuto({
+    request: new Request("http://localhost", {headers: {"x-api-key":key,"x-hiverouter-role":role}}),
+    policy:"balanced", access:["test/a"], body:{}, required:[], settings:{},
+    send:async () => new Response("ok"),
+  });
+  const r = await call("one","captain");
+  await call("one","crew");
+  await call("two","crew");
+  await call("","captain");
+  const payload = {requestId:r.headers.get("x-hiverouter-request-id"),eventId:crypto.randomUUID(),
+    revision:1,role:"captain",phase:"review",verdict:"unknown",evidenceKind:"completion"};
+  const submit = async patch => (await POST(new Request("http://localhost",{method:"POST",
+    headers:{"x-api-key":"one"},body:JSON.stringify({...payload,...patch})}))).status;
+  expect(await submit({verdict:"pass"})).toBe(400);
+  expect(await submit({role:"crew",evidenceKind:"owner"})).toBe(409);
+  expect(await submit({})).toBe(204);
+  const get = (query="",key="") => GET(new Request("http://localhost/api/routing?"+query, {headers:{"x-api-key":key}}));
+  const preview = async (...args) => (await (await get(...args)).json());
+  const row = async (...args) => (await preview(...args)).rows.find(m => m.id==="test/a");
+  expect(await row()).toMatchObject({samples:4, quality:null});
+  expect(await row("client=")).toMatchObject({samples:1});
+  expect((await preview("client=one&role=captain")).decision.role).toBe("captain");
+  expect(await row("client=one")).toMatchObject({samples:2});
+  expect(await row("role=captain")).toMatchObject({samples:1});
+  expect(await submit({revision:2,evidenceKind:"acceptance",verdict:"pass"})).toBe(204);
+  expect((await row("role=captain")).ranking.verified).toBe(1);
+  expect(await row("role=crew")).toMatchObject({samples:2, quality:null});
+  expect((await get("client=two","one")).status).toBe(403);
+  expect((await get("","invalid")).status).toBe(403);
+  expect((await preview("","one")).keys).toEqual([]);
+  expect(JSON.stringify(await preview())).not.toContain("hidden-value");
+  expect(await submit({revision:3})).toBe(204);
+  expect((await row()).quality).toBeNull();
 });

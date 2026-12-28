@@ -61,6 +61,8 @@ export default function AutoRouting() {
   }, []);
   const vi = (deck?.language || locale).startsWith("vi");
   const t = (en, vn) => (vi ? vn : en);
+  const [client, setClient] = useState("*");
+  const [role, setRole] = useState("");
   const [request, setRequest] = useState({ policy: "balanced", task: "general" });
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
@@ -79,7 +81,9 @@ export default function AutoRouting() {
 
   useEffect(() => {
     const ctl = new AbortController();
-    fetch("/api/routing?model=auto/" + request.policy + "&task=" + request.task, { signal: ctl.signal })
+    const query = new URLSearchParams({ model: "auto/" + request.policy, task: request.task, role });
+    if (client !== "*") query.set("client", client);
+    fetch("/api/routing?" + query, { signal: ctl.signal })
       .then((r) => {
         if (!r.ok) throw Error();
         return r.json();
@@ -99,7 +103,7 @@ export default function AutoRouting() {
         if (!ctl.signal.aborted) setLoading(false);
       });
     return () => ctl.abort();
-  }, [request]);
+  }, [request, client, role]);
 
   useLayoutEffect(() => {
     if (viewport.current) viewport.current.scrollTop = scrollTop.current;
@@ -297,7 +301,7 @@ export default function AutoRouting() {
       <section className={card + " p-4 space-y-2 text-sm break-words"}>
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-medium">{t("Last Auto decision", "Lần chọn Auto gần nhất")}</h2>
-          <span className={muted}>auto/{data.policy} · {d.task} · {new Date(d.at).toLocaleString()}</span>
+          <span className={muted}>auto/{data.policy} · {d.role || "—"} · {d.task} · {new Date(d.at).toLocaleString()}</span>
         </div>
         {data.policy === "best" && <p className={muted}>
           {t("Best ranks by quality. Price and latency do not affect the score. Active sessions can keep their model.",
@@ -453,6 +457,25 @@ export default function AutoRouting() {
               ))}
             </div>
             <label className={muted + " flex gap-2 items-center"}>
+              API key
+              <select className={button + " bg-surface text-text max-w-56"} value={client}
+                disabled={busy || loading} onChange={e => { setClient(e.target.value); refresh(); }}>
+                <option value="*">{t("All keys and unkeyed", "Tất cả lượt gọi")}</option>
+                <option value="">{t("Unkeyed", "Không có key")}</option>
+                {data.keys?.map(k => <option key={k.id} value={k.id}>{k.name} · {k.id.slice(-6)}</option>)}
+              </select>
+            </label>
+            <label className={muted + " flex gap-2 items-center"}>
+              {t("Role", "Vai trò")}
+              <select className={button + " bg-surface text-text"} value={role}
+                disabled={busy || loading} onChange={e => { setRole(e.target.value); refresh(); }}>
+                <option value="">{t("All roles", "Tất cả vai trò")}</option>
+                <option value="captain">Captain</option>
+                <option value="crew">Crew</option>
+                <option value="unknown">{t("Unlabelled", "Chưa phân loại")}</option>
+              </select>
+            </label>
+            <label className={muted + " flex gap-2 items-center"}>
               {t("Preview task", "Tác vụ xem trước")}
               <select
                 className={button + " bg-surface text-text"}
@@ -545,9 +568,7 @@ export default function AutoRouting() {
                 "autoFeedback",
                 t("Accept verified feedback from API keys", "Nhận phản hồi đã xác minh từ API key"),
               )}
-              <p className={muted}>{data.keyed
-                ? t("History for the current API key.", "Lịch sử của API key hiện tại.")
-                : t("Preview uses unkeyed history. Each API key learns separately.", "Bản xem trước dùng lịch sử không có key. Mỗi API key học riêng.")}</p>
+              <p className={muted}>{t("Samples count calls across tasks. Quality uses verified outcomes for the preview task. Routing learns separately per key and role.", "Mẫu đếm lượt gọi của mọi tác vụ. Chất lượng dựa trên kết quả đã xác minh cho tác vụ xem trước. Router học riêng theo key và vai trò.")}</p>
               <form
                 className="flex flex-wrap gap-3 items-center"
                 onSubmit={(e) => {

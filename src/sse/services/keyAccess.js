@@ -106,6 +106,10 @@ export async function getKeyAccessContext(request) {
   if (!apiKey) return null;
   const record = await getApiKeyByKey(apiKey);
   if (!record) return null;
+  return accessForRecord(record);
+}
+
+export async function accessForRecord(record) {
   const denied = await checkKeyLimits(record);
   const restricted = !!record.access?.restricted;
   if (!restricted && !denied) return null;
