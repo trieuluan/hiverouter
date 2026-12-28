@@ -9,6 +9,7 @@ import { register } from "../index.js";
 import { FORMATS } from "../formats.js";
 import {
   normalizeResponsesInput,
+  responsesToolContent,
   clampResponsesCallId,
   coerceResponsesArguments,
   coerceResponsesOutput,
@@ -230,7 +231,7 @@ export function openaiResponsesToOpenAIRequest(model, body, stream, credentials)
       result.messages.push({
         role: ROLE.TOOL,
         tool_call_id: item.call_id,
-        content: typeof item.output === "string" ? item.output : JSON.stringify(item.output)
+        content: responsesToolContent(item.output)
       });
     }
     else if (itemType === RESPONSES_ITEM.ADDITIONAL_TOOLS) continue;
@@ -494,12 +495,16 @@ export function openaiToOpenAIResponsesRequest(model, body, stream, credentials)
       }
     }
 
-    // Convert tool results - output must be a string for Responses API
+    // Keep image parts multimodal on the return trip to Responses.
     if (msg.role === ROLE.TOOL) {
       result.input.push({
         type: RESPONSES_ITEM.FUNCTION_CALL_OUTPUT,
         call_id: clampResponsesCallId(msg.tool_call_id),
-        output: coerceResponsesOutput(msg.content)
+        output: Array.isArray(msg.content) && msg.content.some(p => p?.type === "image_url")
+          ? msg.content.map(p => p?.type === "image_url"
+            ? { type: "input_image", image_url: p.image_url?.url ?? p.image_url, detail: p.image_url?.detail ?? "auto" }
+            : { type: "input_text", text: coerceResponsesOutput([p]) })
+          : coerceResponsesOutput(msg.content)
       });
     }
   }

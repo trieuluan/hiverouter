@@ -163,7 +163,7 @@ export function convertResponsesApiFormat(body) {
       pendingToolResults.push({
         role: ROLE.TOOL,
         tool_call_id: item.call_id,
-        content: typeof item.output === "string" ? item.output : JSON.stringify(item.output)
+        content: responsesToolContent(item.output)
       });
     }
     else if (itemType === RESPONSES_ITEM.REASONING) {
@@ -191,4 +191,17 @@ export function convertResponsesApiFormat(body) {
   delete result.reasoning;
 
   return result;
+}
+
+// Keep image results structured for downstream vision adapters. Preserve
+// arbitrary non-multimodal tool JSON as a string, as before.
+export function responsesToolContent(output) {
+  if (typeof output === "string") return output;
+  if (!Array.isArray(output) || !output.some(p => p?.type === "input_image" && p.image_url))
+    return JSON.stringify(output);
+  return output.map(p => {
+    if (p?.type === "input_image" && typeof p.image_url === "string")
+      return { type: "image_url", image_url: { url: p.image_url, detail: p.detail ?? "auto" } };
+    return { type: "text", text: typeof p?.text === "string" ? p.text : JSON.stringify(p) };
+  });
 }

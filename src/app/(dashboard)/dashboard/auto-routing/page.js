@@ -185,7 +185,9 @@ export default function AutoRouting() {
           "Connection cooldown": "Tạm bỏ qua do lỗi kết nối",
           "Quality cooldown": "Tạm nghỉ sau các đánh giá không đạt",
           "Quota cooldown": "Đang chờ hạn mức",
-          "Context limit": "Giới hạn ngữ cảnh",
+          "Context limit": "Vượt giới hạn ngữ cảnh",
+          "Missing vision": "Không hỗ trợ ảnh",
+          "Missing tools": "Không hỗ trợ công cụ",
         }[value] || value
       : value;
   function statusBadge(m) {
@@ -351,7 +353,16 @@ export default function AutoRouting() {
           </div>
         ))}
         {d.attempts.length === 0 && <p className={muted}>{t("No eligible Auto attempt", "Không có lượt Auto đủ điều kiện")}</p>}
-        {d.blocked && <p>{t("Backup skipped", "Bỏ qua dự phòng")} · {d.blocked}</p>}
+        {d.images > 0 && <p className={muted}>
+          {t("Images", "Số ảnh")} {d.images} · {t("Estimated context including output", "Ngữ cảnh ước tính gồm cả đầu ra")} {d.budget.toLocaleString()} tokens
+        </p>}
+        {d.pinReason && <p>
+          {t("Previous model", "Model trước")} · {d.pinReason === "not_available"
+            ? t("Unavailable for this request", "Không khả dụng cho yêu cầu này") : reason(d.pinReason)}
+        </p>}
+        {d.blocked === "pinned_model_unavailable"
+          ? <p>{t("Stopped to avoid repeating tools or losing provider state.", "Đã dừng để tránh chạy lặp công cụ hoặc mất trạng thái phiên.")}</p>
+          : d.blocked && <p>{t("Backup skipped", "Bỏ qua dự phòng")} · {d.blocked}</p>}
         {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({in_flight_budget_exhausted:t("Budget reserved", "Ngân sách tạm giữ"),credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"), payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
         <details className={muted}>
           <summary className="cursor-pointer">{t("Top candidates and exclusions", "Các ứng viên dẫn đầu và lý do loại")}</summary>

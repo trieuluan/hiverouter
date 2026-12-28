@@ -1,3 +1,4 @@
+import { contextBudget } from "./autoContext.js";
 import { familyHints } from "./qualityTiers.js";
 import { capacity } from "./backgroundQuota.js";
 import { budgetUntil, pauseProvider, quotaBlocked } from "./autoQuota.js";
@@ -151,36 +152,50 @@ const pins = new Map();
 function completeBatch(messages, index) {
   // Some clients split parallel tool results across messages. A partial batch
   // must not be forwarded to a new model while another call is still pending.
-  const ids = new Set();
+  const ids = new Map();
+  const seen = new Set();
   let foundCall = false;
   for (let i = index; i >= 0; i--) {
     const msg = messages[i];
-    if (!msg) return false;
+    if (!msg || typeof msg !== "object" || msg.function_call) return false;
     const items = Array.isArray(msg.content) ? msg.content : [];
     const results = items.filter(p => p?.type === "tool_result");
+    if (/_call(_output)?$/.test(msg.type) && !/^(function|custom_tool)_call(_output)?$/.test(msg.type)) return false;
     if (msg.role === "tool" || results.length || /_call_output$/.test(msg.type)) {
-      if (foundCall) break;
+      if (msg.status && msg.status !== "completed") return false;
+      const nested = Array.isArray(msg.output) ? msg.output : [];
+      if (nested.some(p => /(?:_call|_call_output|tool_result|tool_use)$/.test(p?.type))) return false;
+      if (results.length && (msg.role !== "user" || items.some(p => !["text","tool_result"].includes(p?.type)))) return false;
+      if (msg.role === "function" || items.some(p => /_call(_output)?$/.test(p?.type))) return false;
       if (msg.tool_calls || msg.function_call || items.some(p => p?.type === "tool_use") ||
           (msg.role === "tool" && msg.content == null) || results.some(p => p.content == null) ||
           (/_call_output$/.test(msg.type) && msg.output == null)) return false;
       const outputs = results.length ? results.map(p => p.tool_use_id) : [msg.tool_call_id ?? msg.call_id];
       for (const id of outputs) {
-        if (typeof id !== "string" || !id || ids.has(id)) return false;
-        ids.add(id);
+        if (typeof id !== "string" || !id || seen.has(id)) return false;
+        seen.add(id);
+        ids.set(id, /_call_output$/.test(msg.type) ? msg.type.replace(/_output$/, "") : results.length ? "tool_use" : "tool");
       }
       continue;
     }
     const calls = [...(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
       ...items.filter(p => p?.type === "tool_use")];
     if (/_call$/.test(msg.type)) calls.push({ id: msg.call_id });
+    if (calls.length && ((msg.status && msg.status !== "completed") ||
+        (msg.role && msg.role !== "assistant"))) return false;
     if (!calls.length) {
-      if (msg.role === "system" || msg.role === "developer" || msg.type === "reasoning") continue;
-      break;
+      if (msg.type === "reasoning") continue;
+      if (msg.type && msg.type !== "message") return false;
+      if (msg.role === "assistant") break;
+      if (["system", "developer", "user"].includes(msg.role) && (typeof msg.content === "string" ||
+          items.every(p => ["text", "input_text", "image", "image_url", "input_image", "document"].includes(p?.type)))) continue;
+      return false;
     }
     foundCall = true;
-    if (calls.some(call => !ids.delete(call?.id))) return false;
+    const kind = /_call$/.test(msg.type) ? msg.type : msg.tool_calls ? "tool" : "tool_use";
+    if (calls.some(call => ids.get(call?.id) !== kind || !ids.delete(call.id))) return false;
   }
-  return !foundCall || ids.size === 0;
+  return foundCall && ids.size === 0;
 }
 
 function continuityReason(body) {
@@ -218,15 +233,23 @@ function continuityReason(body) {
     for (let j = i - 1; j >= 0; j--) {
       const prev = messages[j];
       if (!prev) return "unknown";
-      if (prev.role === "tool" || prev.role === "function" || prev.tool_call_id ||
+      // A separate user/environment note does not invalidate a proven batch.
+      if (prev.role === "tool" || ["function_call_output", "custom_tool_call_output"].includes(prev.type) ||
+          (prev.role === "user" && Array.isArray(prev.content) && prev.content.some(p => p?.type === "tool_result"))) {
+        return completeBatch(messages, j) ? "completed_tool" : "tool_exchange";
+      }
+      if (prev.role === "function" || prev.tool_call_id ||
           prev.tool_calls?.length || prev.function_call || toolPart(prev) ||
           (Array.isArray(prev.content) && prev.content.some(toolPart))) return "tool_exchange";
+      if (prev.type && !["message","reasoning"].includes(prev.type)) return "unknown";
       if (prev.role === "assistant") break;
     }
     return null;
   }
   return messages.length ? "unknown" : null;
 }
+
+const transportErrors = new WeakSet();
 
 async function sendAttempt(send, model, signal, continuation, creditRecovery) {
   try {
@@ -242,7 +265,9 @@ async function sendAttempt(send, model, signal, continuation, creditRecovery) {
       error?.message !== "fetch failed"
     )
       throw error;
-    return Response.json({ error: { message: "Upstream connection failed" } }, { status: 502 });
+    const response = Response.json({ error: { message: "Upstream connection failed" } }, { status: 502 });
+    transportErrors.add(response);
+    return response;
   }
 }
 
@@ -294,11 +319,8 @@ export async function dispatchAuto({
   const pin = (policy === "best" || (policy === "balanced" && task !== "general")) && !continuity ? null : pins.get(pinKey);
   const needs = [...required];
   if (body.tools?.length) needs.push("tools");
-  // Lower bound only. Do not presume an unknown window can accept a long input.
-  const size = JSON.stringify([body.messages, body.input, body.tools, body.system]).length;
-  const budget =
-    Math.ceil(size / 4) +
-    Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
+  const { budget, images } = contextBudget(body);
+  if (images && !needs.includes("vision")) needs.push("vision");
   const excluded = new Set();
   const background = request.headers.get("x-hiverouter-background") === "benchmark";
   const paused = new Map();
@@ -310,7 +332,7 @@ export async function dispatchAuto({
       task,
       background,
       sticky: pin?.id ?? null,
-      minContext: contextMarker ? 1000000 : budget,
+      minContext: contextMarker ? Math.max(1000000, budget) : budget,
       maxPrice: settings.autoMaxPrice,
     },
     access,
@@ -319,11 +341,16 @@ export async function dispatchAuto({
     paused,
   );
   const db = await store();
-  const fail = () =>
-    Response.json(
-      { error: { code: "no_eligible_model", message: "No eligible Auto model" } },
-      { status: 503 },
-    );
+  // A deterministic rejection must not trigger gateway retries in agent SDKs.
+  const fail = (code = "no_eligible_model") => {
+    const pinned = code === "pinned_model_unavailable";
+    const message = pinned
+      ? "pinned_model_unavailable: cannot safely transfer unfinished tools or provider state"
+      : "no_eligible_model: no compatible Auto model";
+    return Response.json({ error: { code, message } }, {
+      status: pinned ? 409 : 422, headers: { "x-should-retry": "false" },
+    });
+  };
   // Hosted tool declarations protect ambiguous transport failures. A payment
   // refusal before generation on a fresh turn is safe to route elsewhere.
   const hosted = body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type));
@@ -336,7 +363,7 @@ export async function dispatchAuto({
   const seen = new Set();
   for (const m of ordered) {
     const key = m.provider + "/" + m.model;
-    if (m.reason === "Quota cooldown" || m.reason === "Connection cooldown" || m.reason === "Quality cooldown") excluded.add(key);
+    if (m.reason === "Context limit" || m.reason?.startsWith("Missing ") || m.reason === "Quota cooldown" || m.reason === "Connection cooldown" || m.reason === "Quality cooldown") excluded.add(key);
     if (m.reason || excluded.has(key) || seen.has(key)) continue;
     seen.add(key);
     attempts.push(m);
@@ -348,7 +375,12 @@ export async function dispatchAuto({
   const detail = { role, task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
   if (paused.size) detail.paused = Object.fromEntries(paused);
-  let fallbackReason;
+  detail.budget = budget;
+  detail.images = images;
+  detail.guard = continuity;
+  const changed = pin && attempts[0]?.id !== pin.id;
+  if (changed) detail.pinReason = ranked.find(m => m.id === pin.id)?.reason ?? "not_available";
+  let fallbackReason = changed && completed ? "pinned_model_unavailable" : undefined;
   const started = Date.now();
   const saveDecision = () => {
     if (settings.autoLearning === false || request.signal?.aborted) return;
@@ -396,11 +428,11 @@ export async function dispatchAuto({
     if (!paused.size) return fail();
     return budgetError(Math.min(...paused.values()));
   }
-  if (continuity && !completed && pin && attempts[0].id !== pin.id) {
+  if (continuity && !completed && changed) {
     detail.blocked = "pinned_model_unavailable";
     saveDecision();
-    decision("stop", { reason: "pinned_model_unavailable" });
-    return fail();
+    decision("stop", { reason: detail.blocked, guard: continuity, cause: detail.pinReason, budget, images });
+    return fail(detail.blocked);
   }
   for (let index = 0; index < maxAttempts; index++) {
     const m = attempts[index];
@@ -483,7 +515,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          streamIssue ?? (temporary ? reason : exhausted ? "credits_exhausted" : mode),
+          streamIssue ?? (transportErrors.has(response) ? "router_transport_error" : temporary ? reason : exhausted ? "credits_exhausted" : mode),
           role,
         ]);
         db.run(
@@ -522,6 +554,7 @@ export async function dispatchAuto({
       pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
     }
     const headers = new Headers(response.headers);
+    if (streamIssue && !advance) headers.set("x-should-retry", "false");
     if (fallbackReason && response.ok) headers.set("x-hiverouter-fallback-reason", fallbackReason);
     headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);

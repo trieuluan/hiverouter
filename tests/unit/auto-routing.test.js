@@ -19,7 +19,7 @@ vi.mock("@/lib/localDb", () => ({
 vi.mock("@/app/api/v1/models/route.js", () => ({
   buildModelsList: async () => [
     { id: "test/a", capabilities: { tools: ctx.tools } },
-    { id: "test/b", capabilities: { tools: ctx.tools } },
+    { id: "test/b", capabilities: { tools: ctx.tools, vision: ctx.vision }, context_length: ctx.window },
     ...(ctx.more ? [{ id: "test/c" }] : []),
     { id: ctx.more ? "vendor/c" : "other/c" },
     { id: "ollama-local/demo:CLOUD" },
@@ -40,6 +40,7 @@ import { GET } from "../../src/app/api/routing/route.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
   ctx.accounts = null;
+  ctx.vision = ctx.window = undefined;
   ctx.local = ctx.more = ctx.tools = false;
   const sql = new DatabaseSync(":memory:");
   ctx.db = Object.fromEntries(
@@ -60,8 +61,8 @@ function run(send, access = null, body = {}, sessionId) {
 }
 it("rejects all disallowed candidates before dispatch", async () => {
   const send = vi.fn();
-  expect((await run(send, [])).status).toBe(503);
-  expect((await run(send, null, { tools: [{}] })).status).toBe(503);
+  expect((await run(send, [])).status).toBe(422);
+  expect((await run(send, null, { tools: [{}] })).status).toBe(422);
   expect(send).not.toHaveBeenCalled();
 });
 it("retries unavailable routes and keeps streaming content intact", async () => {
@@ -135,7 +136,7 @@ it("expires idle preferences even on tool continuations", async () => {
     const send = vi.fn(async () => new Response("ok"));
     await run(send, ["test/a"], {}, "idle");
     const body = { messages: [{ role: "tool", tool_call_id: "abc" }] };
-    expect((await run(send, ["test/b"], body, "idle")).status).toBe(503);
+    expect((await run(send, ["test/b"], body, "idle")).status).toBe(409);
     now.mockReturnValue(1801001);
     expect((await run(send, ["test/b"], body, "idle")).status).toBe(200);
     expect(send).toHaveBeenCalledTimes(2);
@@ -180,9 +181,7 @@ it("switches after a reset on a new user turn with historical tools", async () =
   });
   expect(await r.text()).toBe("OK");
   expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/a", "test/b"]);
-  expect((await candidates({}, null, "one")).find((m) => m.id === "test/a").reason).toBe(
-    "Connection cooldown",
-  );
+  expect((await candidates({}, null, "one")).find((m) => m.id === "test/a")).toMatchObject({reason:"Connection cooldown",samples:0});
 });
 
 it.each([402, 429, 502, 503, 504])("uses the backup once after %i, excluding failed targets", async (status) => {
@@ -356,9 +355,9 @@ it("respects terminal payment errors", async () => {
 });
 
 it.each([
-  { messages: [{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}] },
-  { messages: [{role:"tool",tool_call_id:"t",content:"done"}] },
-  { input: [{type:"function_call_output",call_id:"t",output:"done"}] },
+  { messages: [{role:"assistant",content:[{type:"tool_use",id:"t"}]},{role:"user",content:[{type:"tool_result",tool_use_id:"t",content:"done"}]}] },
+  { messages: [{role:"assistant",tool_calls:[{id:"t"}]},{role:"tool",tool_call_id:"t",content:"done"}] },
+  { input: [{type:"function_call",call_id:"t"},{type:"function_call_output",call_id:"t",output:"done"}] },
 ])("reuses completed results on proven payment refusal only %j", async body => {
   const send = vi.fn().mockResolvedValueOnce(await paymentRefusal()).mockResolvedValueOnce(new Response("OK"));
   expect(await (await route(send,body)).text()).toBe("OK");
@@ -385,10 +384,10 @@ it("can start at the backup during quota cooldown only for completed client resu
   await route(async()=>new Response(null,{status:402}),{});
   const backup=vi.fn(async()=>new Response("ok"));
   const send=vi.fn();
-  const result=await route(send,{messages:[{role:"tool",tool_call_id:"t",content:"done"}]},backup);
+  const result=await route(send,{messages:[{role:"assistant",tool_calls:[{id:"t"}]},{role:"tool",tool_call_id:"t",content:"done"}]},backup);
   expect(result.status).toBe(200);
   expect(backup.mock.calls[0][2]).toBe(true);
-  expect((await route(send,{previous_response_id:"private"},backup)).status).toBe(503);
+  expect((await route(send,{previous_response_id:"private"},backup)).status).toBe(422);
   expect(backup).toHaveBeenCalledTimes(1);
   expect(send).not.toHaveBeenCalled();
 });
@@ -593,4 +592,46 @@ it("does not retry an interrupted stream or lower the model score", async () => 
   expect((await result.json()).error.code).toBe("stream_interrupted");
   expect(send).toHaveBeenCalledTimes(1);
   expect((await candidates({},null,"one"))[0].samples).toBe(0);
+});
+
+it("transfers only a fully matched client batch after image outputs and notes", async () => {
+  const send = vi.fn(async () => new Response("ok"));
+  await run(send, ["test/a"], {}, "photos");
+  ctx.vision = true;
+  ctx.window = 32000;
+  const ids = Array.from({length:7}, (_, i) => String(i));
+  const calls = ids.map(call_id => ({type:"function_call", call_id}));
+  const image = {type:"input_image", image_url:"data:image/png;base64,"+"a".repeat(500000)};
+  const results = ids.map(call_id => ({type:"function_call_output", call_id, output:+call_id < 2 ? [image] : "ok"}));
+  const notes = [{role:"developer",content:"note"}, {role:"user",content:"continue"}];
+  for (const batch of [results.slice(1), [...results, results[0]], [results[0]], []]) {
+    const r = await run(send, ["test/b"], {input:[...calls,...batch,...notes]}, "photos");
+    expect(r.status).toBe(409);
+    expect(r.headers.get("x-should-retry")).toBe("false");
+  }
+  expect(send).toHaveBeenCalledTimes(1);
+  const body = {input:[...calls,...results.reverse(),...notes]};
+  const original = JSON.stringify(body);
+  const r = await run(send,null,body,"photos");
+  expect(JSON.stringify(body)).toBe(original);
+  expect(r.headers.get("x-hiverouter-fallback-reason")).toBe("pinned_model_unavailable");
+  expect(send.mock.calls.map(([m])=>m.id)).toEqual(["test/a","test/b"]);
+  expect(ctx.db.get("SELECT COUNT(*) AS n FROM auto_attempts").n).toBe(2);
+});
+
+it("never replays orphaned, hosted or incomplete results after payment denial", async () => {
+  for (const input of [
+    [{type:"function_call_output",call_id:"a",output:"ok"}],
+    [{type:"function_call",call_id:"a"},{type:"custom_tool_call_output",call_id:"a",output:"ok"}],
+    [{type:"function_call",call_id:"missing"},{type:"function_call",call_id:"a"},
+      {type:"function_call_output",call_id:"a",output:"ok"},{type:"function_call",call_id:"b"},
+      {type:"function_call_output",call_id:"b",output:"ok"}],
+    [{type:"computer_call",call_id:"a"},{type:"computer_call_output",call_id:"a",output:"ok"}],
+    [{type:"function_call",call_id:"a",status:"in_progress"},{type:"function_call_output",call_id:"a",output:"ok"}]
+  ]) {
+    const send=vi.fn(async()=>paymentRefusal());
+    await route(send,{input});
+    expect(send).toHaveBeenCalledTimes(1);
+    ctx.db.run("DELETE FROM auto_attempts");
+  }
 });
