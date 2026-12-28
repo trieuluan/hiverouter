@@ -5,8 +5,10 @@ import { estimateInputTokens } from "../utils/usageTracking.js";
 const limits = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 
 // Do not trust a downstream status code alone. Only mark an explicit
-// pre-generation budget rejection, and never forward this marker over HTTP.
+// pre-generation refusal, and never forward this marker over HTTP.
 const refused = new WeakSet();
+const partial = new WeakSet();
+export const hasPartialGeneration = response => partial.has(response);
 const inflight = new WeakMap();
 export const budgetReset = response => inflight.get(response);
 
@@ -39,8 +41,28 @@ function quotaDenied(error) {
     )
   );
 }
+// Inspect only the provider envelope, before adapters stringify it. A status,
+// retry delay, or rate-limit wording in an arbitrary message is insufficient.
+function rateDenied(error) {
+  const detail = error?.error;
+  if (!detail || typeof detail !== "object" || Array.isArray(detail)) return false;
+  if (error.type != null && error.type !== "error") return false;
+  return [detail.type, detail.code].some(value =>
+    typeof value === "string" && /^(rate_limit_error|rate_limit_exceeded|too_many_requests)$/i.test(value)
+  );
+}
+
+const generationFields = [
+  "choices", "output", "output_text", "usage", "content", "tool_calls", "tool_use",
+  "function_call", "delta", "events", "candidates", "response", "completion",
+];
+
 export const isPreflight = (response) => refused.has(response);
 export function propagatePreflight(upstream, response) {
+  if (partial.has(upstream)) {
+    partial.add(response);
+    response.headers.set("x-should-retry", "false");
+  }
   if (inflight.has(upstream)) inflight.set(response, inflight.get(upstream));
   if (exhausted.has(upstream)) exhausted.add(response);
   if (refused.has(upstream)) refused.add(response);
@@ -62,7 +84,7 @@ function preflightLimit(error, current) {
 export async function inspectCreditDenial(response, body) {
   if (
     ![402, 429].includes(response.status) ||
-    response.headers.get("content-type")?.includes("text/event-stream")
+    response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")
   )
     return null;
   const error = await response
@@ -70,9 +92,13 @@ export async function inspectCreditDenial(response, body) {
     .json()
     .catch(() => null);
   const detail = error?.error ?? error;
+  // A mixed envelope cannot prove a refusal, including credit reductions.
+  if ([error, detail, detail?.metadata, detail?.details].some(part =>
+    generationFields.some(k => part?.[k] != null))) {
+    partial.add(response);
+    return null;
+  }
   if (detail?.metadata?.reason === "in_flight_budget_exhausted") {
-    // No retries for partial generations or mixed result/error envelopes.
-    if ([error, detail].some(part => ["choices","output","usage","content","tool_calls","delta"].some(k => part[k] != null))) return null;
     refused.add(response);
     inflight.set(response, retryTime(response, detail));
     return null;
@@ -82,7 +108,11 @@ export async function inspectCreditDenial(response, body) {
     refused.add(response);
     return null;
   }
-  if (response.status !== 402 || response.headers.get("x-should-retry") === "false") return null;
+  if (response.headers.get("x-should-retry") === "false") return null;
+  if (response.status === 429) {
+    if (rateDenied(error)) refused.add(response);
+    return null;
+  }
   const fields = limits.filter((key) => body[key] != null);
   if (fields.length !== 1 || preflightLimit(error, body[fields[0]]) === null) return null;
   refused.add(response);

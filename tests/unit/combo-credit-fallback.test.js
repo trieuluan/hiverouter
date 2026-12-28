@@ -75,3 +75,16 @@ it("isolates translated tool history on a confirmed preflight fallback", async (
   expect(handleSingleModel).toHaveBeenCalledTimes(2);
   expect(body).toEqual(original);
 });
+
+it.each([true, false])("honors a completed tool boundary in a throttled combo, pinned=%s", async pinned => {
+  const { inspectCreditDenial, propagatePreflight } = await import("../../open-sse/services/creditRecovery.js");
+  const upstream = Response.json({type:"error",error:{type:"rate_limit_error"}},{status:429});
+  await inspectCreditDenial(upstream, {});
+  const wrapped = Response.json({error:{message:"wrapped rejection"}},{status:429});
+  propagatePreflight(upstream, wrapped);
+  const handleSingleModel = vi.fn().mockResolvedValueOnce(wrapped).mockResolvedValueOnce(new Response("ok"));
+  const result = await handleComboChat({body:{},models:["first/a","second/b"],handleSingleModel,
+    pinned,paymentOnly:true,log:{info:vi.fn(),warn:vi.fn()},comboName:"rate-limit",comboStrategy:"fallback"});
+  expect(result.status).toBe(pinned ? 429 : 200);
+  expect(handleSingleModel).toHaveBeenCalledTimes(pinned ? 1 : 2);
+});

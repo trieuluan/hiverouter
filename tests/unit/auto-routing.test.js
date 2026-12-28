@@ -720,3 +720,82 @@ it("temporarily skips unsupported routes without counting a quality sample", asy
   await crew({}, {}, send);
   expect(send.mock.calls[0][0].id).toBe("test/b");
 });
+
+const completedTool = {messages: [
+  {role:"user", content:"read once"},
+  {role:"assistant", tool_calls:[{id:"call-a", type:"function", function:{name:"read",arguments:"{}"}}]},
+  {role:"tool", tool_call_id:"call-a", content:"private-result"},
+]};
+async function throttle(payload = {type:"error", error:{type:"rate_limit_error"}}, headers = {}) {
+  const response = Response.json(payload, {status:429,headers});
+  const execute = vi.fn(async () => ({response}));
+  const result = await executeWithCredit(execute, {body:completedTool});
+  expect(execute).toHaveBeenCalledTimes(1);
+  return result.response;
+}
+
+it.each([
+  completedTool,
+  {messages:[{role:"assistant",content:[{type:"tool_use",id:"a"}]},
+    {role:"user",content:[{type:"tool_result",tool_use_id:"a",content:[{type:"text",text:"private-result"}]}]}]},
+  {input:[{type:"function_call",call_id:"a"},{type:"function_call_output",call_id:"a",output:"private-result"}]},
+])("switches on a verified pre-generation throttle after complete tools %j", async body => {
+  ctx.more = true;
+  const send = vi.fn().mockResolvedValueOnce(await throttle()).mockResolvedValueOnce(new Response("OK"));
+  const result = await route(send,body);
+  expect(await result.text()).toBe("OK");
+  expect(result.headers.get("x-hiverouter-fallback-reason")).toBe("rate_limit");
+  expect(send.mock.calls.map(([m])=>m.id)).toEqual(["test/a","vendor/c"]);
+  expect(ctx.db.get("SELECT detail FROM auto_decisions").detail).not.toContain("private-result");
+  expect((await candidates({},null,"one")).find(m=>m.id==="test/a")).toMatchObject({samples:0,reason:"Quota cooldown"});
+});
+
+it.each([
+  [{error:{message:"rate_limit_error"}}],
+  [{error:{type:"rate_limit_error"}}, {"x-should-retry":"false"}],
+  [{error:{type:"rate_limit_error"}}, {"content-type":"text/event-stream"}],
+  [{error:{type:"rate_limit_error"},usage:{output_tokens:1}}],
+  [{error:{type:"rate_limit_error",delta:{text:"partial"}}}],
+  [{error:{type:"rate_limit_error"},tool_calls:[{}]}],
+  [{error:{code:"insufficient_quota",content:"partial"}}],
+])("does not replay terminal or ambiguous throttling %j", async (error,headers) => {
+  const send = vi.fn().mockResolvedValue(await throttle(error,headers));
+  const backup = vi.fn();
+  const response = await route(send,completedTool,backup);
+  expect(response.status).toBe(429);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it.each([
+  {...completedTool,previous_response_id:"remote"},
+  {messages:completedTool.messages.slice(0,2)},
+  {messages:[...completedTool.messages,completedTool.messages.at(-1)]},
+  {messages:[{role:"assistant",tool_calls:[{id:"a"},{id:"b"}]}, {role:"tool",tool_call_id:"a",content:"ok"}]},
+  {messages:[{role:"assistant",tool_calls:[{id:"a",status:"in_progress"}]}, {role:"tool",tool_call_id:"a",content:"ok"}]},
+])("keeps incomplete or remote exchanges pinned on proven 429 %j", async body => {
+  const send = vi.fn().mockResolvedValue(await throttle());
+  const backup = vi.fn();
+  expect((await route(send,body,backup)).status).toBe(429);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("uses the backup once after 402 and 429 with both targets excluded", async () => {
+  const send = vi.fn().mockResolvedValueOnce(await paymentRefusal()).mockResolvedValueOnce(await throttle());
+  const backup = vi.fn(async excluded => {
+    expect([...excluded]).toEqual(["test/a","test/b"]);
+    return new Response("OK");
+  });
+  expect(await (await route(send,completedTool,backup)).text()).toBe("OK");
+  expect(backup).toHaveBeenCalledTimes(1);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it("never retries even a fresh request with partial output in a rate error", async () => {
+  const send = vi.fn().mockResolvedValue(await throttle({error:{type:"rate_limit_error"},output:[{}]}));
+  const response = await route(send,{input:"hello"});
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(send).toHaveBeenCalledTimes(1);
+});

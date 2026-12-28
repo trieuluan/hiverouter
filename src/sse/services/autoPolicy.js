@@ -28,7 +28,7 @@ export function rankModels(
     }
     // Payment rejection is specific to the available budget, not model quality.
     if (e.status === 402 || e.status === 429) s.until = Math.max(s.until, e.at + 60000);
-    if (e.status === 402) {
+    if (e.status === 402 || e.status === 429) {
       stats.set(e.model, s);
       continue;
     }

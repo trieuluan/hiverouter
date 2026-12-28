@@ -1,3 +1,4 @@
+import { continuityReason, hasHostedTools } from "../services/continuity.js";
 import { budgetReset, isExhausted } from "open-sse/services/creditRecovery.js";
 import { budgetUntil, pauseProvider, quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
 import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
@@ -165,7 +166,7 @@ export async function handleChat(request, clientRawRequest = null) {
           decision("skip_combo", { blocked });
           return null;
         }
-        const response = await handleChatCombo({ ...body, model: fallback }, fallback, members, { ...context, excluded, continuation });
+        const response = await handleChatCombo({ ...structuredClone(body), model: fallback }, fallback, members, { ...context, excluded, continuation });
         if (!response) return null;
         const headers = new Headers(response.headers);
         headers.set("x-hiverouter-fallback", fallback);
@@ -180,20 +181,25 @@ export async function handleChat(request, clientRawRequest = null) {
     }
   }
   if (fallback) return errorResponse(HTTP_STATUS.BAD_REQUEST, "Auto policy is shadowed by an alias");
-  if (comboModels) return handleChatCombo(body, modelStr, comboModels, context);
+  const guard = continuityReason(body);
+  const continuation = Boolean(guard || hasHostedTools(body));
+  const pinned = Boolean(guard && guard !== "completed_tool");
+  const guarded = { ...context, continuation, pinned };
+  if (comboModels) return handleChatCombo(body, modelStr, comboModels, guarded);
 
   // Single model request — may still switch to a capacity-adapter model if the
   // target lacks a capability the request needs (e.g. no vision, request has an image).
   const requiredCapabilities = detectRequiredCapabilities(body);
   const soloAugmented = await filterAdapterModels(keyAccess, augmentModelsWithCapacityAdapter([modelStr], requiredCapabilities, settings), [modelStr]);
-  if (soloAugmented.length > 1) {
+  if (!pinned && soloAugmented.length > 1) {
     const adapterAdded = soloAugmented.filter((m) => m !== modelStr);
     log.info("CHAT", `Capacity adapter for [${[...requiredCapabilities].join(",")}] on "${modelStr}" → trying ${soloAugmented.join(", ")}`);
     return handleComboChat({
       body,
       models: soloAugmented,
+      paymentOnly: continuation,
       handleSingleModel: withCapacityAdapterStripping(
-        (b, m) => handleSingleModelChat(b, m, context),
+        (b, m) => handleSingleModelChat(b, m, guarded),
         adapterAdded
       ),
       log,
@@ -202,7 +208,7 @@ export async function handleChat(request, clientRawRequest = null) {
     });
   }
 
-  return handleSingleModelChat(body, modelStr, context, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
+  return handleSingleModelChat(body, modelStr, guarded, contextMarker ? `${modelStr.slice(modelStr.indexOf("/") + 1)}[${contextMarker}]` : null);
 }
 
 // Top-level and nested combos share one request snapshot, but never share an active path.
@@ -213,9 +219,17 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   let members = comboModels.filter((m) => typeof m === "string" && m && !path.has(m));
   // Resolve aliases before comparing so a combo cannot immediately retry a
   // failed Auto endpoint under a different name. Nested combos inherit the set.
-  if (context.excluded?.size) {
+  if (context.excluded) {
     const resolved = await Promise.all(members.map(m => getModelInfo(m)));
-    members = members.filter((_, i) => !budgetUntil(resolved[i].provider) && !context.excluded.has(resolved[i].provider + "/" + resolved[i].model));
+    const seen = new Set(context.excluded);
+    members = members.filter((_, i) => {
+      const { provider, model } = resolved[i];
+      if (!provider) return true; // nested combo
+      const key = provider + "/" + model;
+      if (budgetUntil(provider) || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
     if (!members.length && !context.path) return null;
   }
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
@@ -231,7 +245,8 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   const child = { ...context, path, comboLookup, deferUnsupported: null };
   // Never fan a hosted action out to parallel seats after a preflight refusal.
   if (comboStrategy === "fusion" && context.continuation) {
-    return context.path ? errorResponse(402, "Hosted tools cannot retry through fusion") : null;
+    return context.excluded && !context.path ? null :
+      errorResponse(409, "A tool continuation cannot fan out to multiple models");
   }
   if (comboStrategy === "fusion") {
     const panel = [];
@@ -284,6 +299,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   return handleComboChat({
     body, models, comboLookup, capabilityRank, deferUnsupported,
     paymentOnly: context.continuation,
+    pinned: context.pinned,
     handleSingleModel: withCapacityAdapterStripping(
       (b, m, defer) => handleSingleModelChat(b, m, defer ? { ...child, deferUnsupported: defer } : child),
       adapterAdded
@@ -320,6 +336,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   if ((context.excluded && budgetUntil(provider)) || context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
     return errorResponse(503, "Route unavailable");
   }
+
+  // Share canonical attempts across aliases and nested backup combos.
+  context.excluded?.add(provider + "/" + model);
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -401,7 +420,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       // Auto owns retries. Never multiply its attempts at the transport layer.
-      autoAttempt: Boolean(resolved || context.excluded),
+      autoAttempt: Boolean(resolved || context.excluded || context.continuation),
       getCreditPricing: context.excluded || context.creditRecovery
         ? () => getPricingForModel(provider, model) : null,
       accountChanged: excludeConnectionIds.size > 0,
@@ -469,7 +488,8 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         .catch(() => log.warn("AUTO", "Could not save quota exclusion"));
       return result.response;
     }
-    if (context.continuation || ((resolved || context.excluded) && [402, 502, 503, 504].includes(result.status))) {
+    if (context.continuation || result.response?.headers?.get("x-should-retry") === "false" ||
+        ((resolved || context.excluded) && [402, 502, 503, 504].includes(result.status))) {
       return result.response;
     }
 

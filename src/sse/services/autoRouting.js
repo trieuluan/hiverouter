@@ -1,8 +1,9 @@
+import { continuityReason, hasHostedTools } from "./continuity.js";
 import { contextBudget } from "./autoContext.js";
 import { familyHints } from "./qualityTiers.js";
 import { capacity } from "./backgroundQuota.js";
 import { budgetUntil, pauseProvider, quotaBlocked } from "./autoQuota.js";
-import { budgetReset, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
+import { budgetReset, hasPartialGeneration, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask, taskInput } from "./coldRanking.js";
@@ -148,108 +149,6 @@ export async function candidates(options, access, client, unavailable = null, pa
 
 const pins = new Map();
 
-// A new user turn may contain old tool results in its history. Only replay a
-// stateless inference request, never an active tool exchange or hosted action.
-function completeBatch(messages, index) {
-  // Some clients split parallel tool results across messages. A partial batch
-  // must not be forwarded to a new model while another call is still pending.
-  const ids = new Map();
-  const seen = new Set();
-  let foundCall = false;
-  for (let i = index; i >= 0; i--) {
-    const msg = messages[i];
-    if (!msg || typeof msg !== "object" || msg.function_call) return false;
-    const items = Array.isArray(msg.content) ? msg.content : [];
-    const results = items.filter(p => p?.type === "tool_result");
-    if (/_call(_output)?$/.test(msg.type) && !/^(function|custom_tool)_call(_output)?$/.test(msg.type)) return false;
-    if (msg.role === "tool" || results.length || /_call_output$/.test(msg.type)) {
-      if (msg.status && msg.status !== "completed") return false;
-      const nested = Array.isArray(msg.output) ? msg.output : [];
-      if (nested.some(p => /(?:_call|_call_output|tool_result|tool_use)$/.test(p?.type))) return false;
-      if (results.length && (msg.role !== "user" || items.some(p => !["text","tool_result"].includes(p?.type)))) return false;
-      if (msg.role === "function" || items.some(p => /_call(_output)?$/.test(p?.type))) return false;
-      if (msg.tool_calls || msg.function_call || items.some(p => p?.type === "tool_use") ||
-          (msg.role === "tool" && msg.content == null) || results.some(p => p.content == null) ||
-          (/_call_output$/.test(msg.type) && msg.output == null)) return false;
-      const outputs = results.length ? results.map(p => p.tool_use_id) : [msg.tool_call_id ?? msg.call_id];
-      for (const id of outputs) {
-        if (typeof id !== "string" || !id || seen.has(id)) return false;
-        seen.add(id);
-        ids.set(id, /_call_output$/.test(msg.type) ? msg.type.replace(/_output$/, "") : results.length ? "tool_use" : "tool");
-      }
-      continue;
-    }
-    const calls = [...(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
-      ...items.filter(p => p?.type === "tool_use")];
-    if (/_call$/.test(msg.type)) calls.push({ id: msg.call_id });
-    if (calls.length && ((msg.status && msg.status !== "completed") ||
-        (msg.role && msg.role !== "assistant"))) return false;
-    if (!calls.length) {
-      if (msg.type === "reasoning") continue;
-      if (msg.type && msg.type !== "message") return false;
-      if (msg.role === "assistant") break;
-      if (["system", "developer", "user"].includes(msg.role) && (typeof msg.content === "string" ||
-          items.every(p => ["text", "input_text", "image", "image_url", "input_image", "document"].includes(p?.type)))) continue;
-      return false;
-    }
-    foundCall = true;
-    const kind = /_call$/.test(msg.type) ? msg.type : msg.tool_calls ? "tool" : "tool_use";
-    if (calls.some(call => ids.get(call?.id) !== kind || !ids.delete(call.id))) return false;
-  }
-  return foundCall && ids.size === 0;
-}
-
-function continuityReason(body) {
-  if (body.previous_response_id || body.conversation || body.background || body.mcp_servers?.length ||
-      body.continuationToken || body.container) return "stateful";
-  const messages = body.messages ?? body.input;
-  if (!Array.isArray(messages)) return messages == null || typeof messages === "string" ? null : "unknown";
-  const toolPart = (part) => /(?:_call|_call_output|tool_result|tool_use)$/.test(part?.type);
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const msg = messages[i];
-    if (!msg || typeof msg !== "object") return "unknown";
-    // A completed client tool result can be re-sent as data on a proven
-    // preflight refusal. Never replay a pending invocation or hosted state.
-    const result = msg.role === "tool" && msg.tool_call_id && msg.content != null &&
-      !toolPart(msg) && !(Array.isArray(msg.content) && msg.content.some(toolPart)) ||
-      ["function_call_output","custom_tool_call_output"].includes(msg.type) && msg.call_id && msg.output != null ||
-      msg.role === "user" && !toolPart(msg) && Array.isArray(msg.content) &&
-      msg.content.some(p => p?.type === "tool_result" && p.tool_use_id && p.content != null) &&
-      msg.content.every(p => p?.type === "text" || (p?.type === "tool_result" && p.tool_use_id && p.content != null));
-    if (result && !msg.tool_calls && !msg.function_call) {
-      return completeBatch(messages, i) ? "completed_tool" : "tool_exchange";
-    }
-    if (msg.role === "tool" || msg.role === "function" || msg.tool_call_id ||
-        msg.tool_calls?.length || msg.function_call || toolPart(msg) ||
-        (Array.isArray(msg.content) && msg.content.some(toolPart))) return "tool_exchange";
-    if (msg.type != null && msg.type !== "message") return "unknown";
-    const note = msg.role === "system" || msg.role === "developer";
-    if (typeof msg.content !== "string" && !(Array.isArray(msg.content) && msg.content.length &&
-        msg.content.every((part) => ["text", "input_text"].includes(part?.type) ||
-          (!note && ["image", "input_image", "image_url", "document"].includes(part?.type))))) return "unknown";
-    if (note) continue;
-    if (msg.role !== "user") return "unfinished_turn";
-    // A client can append a separate user-role environment note while a tool
-    // exchange is pending. Only a normal assistant turn closes that exchange.
-    for (let j = i - 1; j >= 0; j--) {
-      const prev = messages[j];
-      if (!prev) return "unknown";
-      // A separate user/environment note does not invalidate a proven batch.
-      if (prev.role === "tool" || ["function_call_output", "custom_tool_call_output"].includes(prev.type) ||
-          (prev.role === "user" && Array.isArray(prev.content) && prev.content.some(p => p?.type === "tool_result"))) {
-        return completeBatch(messages, j) ? "completed_tool" : "tool_exchange";
-      }
-      if (prev.role === "function" || prev.tool_call_id ||
-          prev.tool_calls?.length || prev.function_call || toolPart(prev) ||
-          (Array.isArray(prev.content) && prev.content.some(toolPart))) return "tool_exchange";
-      if (prev.type && !["message","reasoning"].includes(prev.type)) return "unknown";
-      if (prev.role === "assistant") break;
-    }
-    return null;
-  }
-  return messages.length ? "unknown" : null;
-}
-
 const transportErrors = new WeakSet();
 
 async function sendAttempt(send, model, signal, continuation, creditRecovery) {
@@ -355,7 +254,7 @@ export async function dispatchAuto({
   };
   // Hosted tool declarations protect ambiguous transport failures. A payment
   // refusal before generation on a fresh turn is safe to route elsewhere.
-  const hosted = body.tools?.some?.((tool) => tool?.type && !["function", "custom"].includes(tool.type));
+  const hosted = hasHostedTools(body);
   const continuation = Boolean(continuity || hosted);
   const completed = continuity === "completed_tool";
   const canReduce = !continuity || completed;
@@ -401,10 +300,10 @@ export async function dispatchAuto({
   };
   // No model has received this request yet. A completed client result may
   // go directly to the backup when the primary is still cooling down.
-  const backup = async (reason) => {
+  const backup = async (reason, verified = false) => {
     const blocked = request.signal?.aborted ? "aborted"
       : completed && !attempts.length && !excluded.size ? "no_authorized_candidate"
-      : continuation && !completed && reason !== "payment_required" && reason !== "credits_exhausted" ? "continuation"
+      : continuation && !completed && !verified ? "continuation"
       : contextMarker ? "context_requirement"
       : !onEmpty ? "no_combo"
       : background ? "background_quota" : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
@@ -422,6 +321,7 @@ export async function dispatchAuto({
     if (!response) return response;
     const headers = new Headers(response.headers);
     headers.set("x-hiverouter-fallback-reason", fallbackReason || reason);
+    if (!response.ok) headers.set("x-should-retry", "false");
     return new Response(response.body, { status: response.status, headers });
   };
   if (!attempts.length) {
@@ -498,13 +398,19 @@ export async function dispatchAuto({
       : status === 429 ? "rate_limit" : "unavailable");
     const retry = temporary || unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
       response.headers.get("x-should-retry") !== "false");
-    const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
-    const advance = !["router_translation_error", "stream_interrupted"].includes(streamIssue) && retry && !request.signal?.aborted && !protectedTurn;
+    // Only origin-verified refusals can move a completed exchange. A raw
+    // status (including a gateway 429) cannot authorize replay.
+    const rateDenied = status === 429 && !payment && isPreflight(response);
+    const verified = canReduce && isPreflight(response);
+    const protectedTurn = continuation && !verified;
+    const partial = hasPartialGeneration(response);
+    const advance = retry && !partial && !protectedTurn && !request.signal?.aborted &&
+      !["router_translation_error", "stream_interrupted"].includes(streamIssue);
     if (advance) fallbackReason = reason;
     const downgraded = index > 0 && m.ranking.priority < attempts[0].ranking.priority;
     detail.attempts.push({ ...summary(m), mode, status, downgraded, guard: continuity, retryAt: reset || undefined,
       reason: !response.ok && retry ? reason : undefined,
-      stopped: !!streamIssue && !advance,
+      stopped: partial || (!!streamIssue && !advance),
       blocked: !response.ok && protectedTurn ? "continuation" : undefined });
     saveDecision();
     if (!request.signal?.aborted && settings.autoLearning !== false) {
@@ -531,20 +437,21 @@ export async function dispatchAuto({
     if (!response.ok || index > 0) {
       decision("result", { id, model: m.id, status, ms,
         reason: request.signal?.aborted ? "aborted" : response.ok ? "recovered" :
-          streamIssue ? streamIssue : !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? reason : "retryable" });
+          partial ? "partial_generation" : streamIssue ? streamIssue : !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? reason : "retryable" });
     }
     if (advance) {
       excluded.add(m.provider + "/" + m.model);
       if (index + 1 >= Math.min(maxAttempts, attempts.length)) {
-        const result = await backup(payment ? reason : "attempts_exhausted");
+        const result = await backup(payment || rateDenied ? reason : "attempts_exhausted", verified);
         if (result) {
           await response.body?.cancel().catch(() => {});
           return result;
         }
       } else {
-        if (payment) {
-          // Prefer another eligible provider with a separate credit balance.
-          const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider && candidate.ranking.priority === attempts[index + 1].ranking.priority);
+        if (payment || rateDenied) {
+          // An independent provider avoids sharing the throttled account.
+          const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider &&
+            (rateDenied || candidate.ranking.priority === attempts[index + 1].ranking.priority));
           if (other > index + 1) attempts.splice(index + 1, 0, attempts.splice(other, 1)[0]);
         }
         decision("next_model", { from: m.id, to: attempts[index + 1].id, status, reason });
@@ -557,7 +464,7 @@ export async function dispatchAuto({
       pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
     }
     const headers = new Headers(response.headers);
-    if (streamIssue && !advance) headers.set("x-should-retry", "false");
+    if (!response.ok && (continuation || partial || streamIssue || advance)) headers.set("x-should-retry", "false");
     if (fallbackReason && response.ok) headers.set("x-hiverouter-fallback-reason", fallbackReason);
     headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);

@@ -210,7 +210,10 @@ export function detectRequiredCapabilities(body) {
   const contents = body.contents || body.request?.contents;                      // gemini / antigravity
   for (const c of trailingUserItems(contents)) scanContent(c.parts);
 
-  // search: temporarily disabled in auto-switch (feature not wired yet).
+  // Built-in search requires provider support. A client-defined function
+  // named web_search is executed by the client and remains portable.
+  if (Array.isArray(body.tools) && body.tools.some(tool =>
+    /^web_search(?:_preview)?(?:_\d+)?$/.test(tool?.type))) required.add("search");
 
   return required;
 }
@@ -376,6 +379,7 @@ export async function handleComboChat({
   capabilityRank = null,
   deferUnsupported = null,
   paymentOnly = false,
+  pinned = false,
   sessionId = null,
   smartPolicy = "smart",
   sessionSticky = true,
@@ -504,7 +508,7 @@ export async function handleComboChat({
       // Each candidate starts with the original history, including tool IDs.
       const attemptBody = attempts.length > 1 || defer ? structuredClone(body) : body;
       const result = defer ? await run(attemptBody, modelStr, defer) : await run(attemptBody, modelStr);
-      if ((!isExhausted(result) && result.headers?.get?.("x-should-retry") === "false") ||
+      if (pinned || (!isExhausted(result) && result.headers?.get?.("x-should-retry") === "false") ||
           (paymentOnly && !isPreflight(result))) return result;
 
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.
