@@ -1,3 +1,10 @@
+# v0.6.25 (2026-12-29)
+
+- Auto and combo routing can switch models after a verified rate limit refusal while preserving completed tool results.
+- Stop retries for partial output, unfinished tool calls and provider-managed state. Skip duplicate backup routes and prefer another provider when throttled.
+- Rate limits affect availability without lowering model quality scores.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.25` and restart HiveRouter.
+
 # v0.6.24 (2026-12-29)
 
 - Auto Routing now filters models using the latest request's context, tools, images, access and live availability. Show exclusions on demand or simulate a different task.
