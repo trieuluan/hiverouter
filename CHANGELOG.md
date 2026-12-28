@@ -1,3 +1,10 @@
+# v0.6.22 (2026-12-28)
+
+- Estimate image context from pixel dimensions and preserve image tool results across Responses and Chat conversions.
+- Auto switches models only after matching client tool calls to their results. Incomplete exchanges stop without automatic gateway retries.
+- Show estimated image context and explain why Auto could not keep the previous model. Router transport failures no longer reduce model scores.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.22` and restart HiveRouter.
+
 # v0.6.21 (2026-12-28)
 
 - Recover missing text from final Responses events and validate tool calls before forwarding them. Conflicting calls stop without replay.
