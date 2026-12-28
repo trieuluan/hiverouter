@@ -308,11 +308,17 @@ export async function dispatchAuto({
   const decision = (action, fields = {}) =>
     log.info("AUTO", JSON.stringify({ trace, policy, action, ...fields }));
   const input = taskInput(body);
-  const task = requestTask(body, input);
-  decision("start", { task, source: input.source });
+  const inferred = requestTask(body, input);
   const client = await clientId(request);
   const label = client && request.headers.get("x-hiverouter-role");
   const role = ["captain", "crew"].includes(label) ? label : "unknown";
+  // Only a keyed primary Crew call may supply the phase. Never infer it from
+  // a tool result or a system message. Older proxies can omit this header.
+  const phase = role === "crew" && request.headers.get("x-hiverouter-task");
+  const explicit = ["coding", "planning", "review"].includes(phase);
+  const task = explicit ? phase :
+    role === "crew" && inferred === "general" && body.tools?.length ? "coding" : inferred;
+  decision("start", { task, source: explicit ? "phase" : input.source });
   const pinKey = sessionId && JSON.stringify([client, sessionId, policy, role]);
   const saved = pins.get(pinKey);
   const continuity = continuityReason(body);
@@ -326,18 +332,11 @@ export async function dispatchAuto({
   const background = request.headers.get("x-hiverouter-background") === "benchmark";
   const paused = new Map();
   const operational = request.headers.get("x-hiverouter-strategy") === "operational";
+  // Retain only routing constraints, never the input, tool definitions or session ID.
+  const constraints = { operational, needs, background, sticky: pin?.id ?? null,
+    minContext: contextMarker ? Math.max(1000000, budget) : budget };
   const ranked = await candidates(
-    {
-      policy,
-      operational,
-      needs,
-      role,
-      task,
-      background,
-      sticky: pin?.id ?? null,
-      minContext: contextMarker ? Math.max(1000000, budget) : budget,
-      maxPrice: settings.autoMaxPrice,
-    },
+    { ...constraints, policy, role, task, maxPrice: settings.autoMaxPrice },
     access,
     client,
     excluded,
@@ -378,6 +377,7 @@ export async function dispatchAuto({
   const detail = { role, task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
   if (paused.size) detail.paused = Object.fromEntries(paused);
+  detail.constraints = constraints;
   detail.budget = budget;
   detail.images = images;
   detail.guard = continuity;
@@ -518,7 +518,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          streamIssue ?? (transportErrors.has(response) ? "router_transport_error" : temporary ? reason : exhausted ? "credits_exhausted" : mode),
+          streamIssue ?? (unsupported ? "unsupported_model" : transportErrors.has(response) ? "router_transport_error" : temporary ? reason : exhausted ? "credits_exhausted" : mode),
           role,
         ]);
         db.run(

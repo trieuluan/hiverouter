@@ -647,3 +647,76 @@ it("does not explore on operational requests", async () => {
   });
   expect(result.headers.get("x-hiverouter-selection")).toBe("exploit");
 });
+
+const latest = async (headers = {}) => (await GET(new Request(
+  "http://localhost/api/routing?model=auto/balanced&task=latest", { headers }
+))).json();
+function crew(body, headers = {}, send = async () => new Response("ok")) {
+  return dispatchAuto({
+    request: new Request("http://localhost", { headers: {
+      "x-api-key": "one", "x-hiverouter-role": "crew", ...headers,
+    } }),
+    body, access: null, policy: "balanced", required: [], settings: {}, send,
+  });
+}
+
+it("replays latest requirements with live access, context and provider checks", async () => {
+  expect(await latest()).toMatchObject({ missing: true, rows: [] });
+  ctx.tools = true;
+  ctx.window = 32000;
+  await crew({ tools: [{}], max_tokens: 8000, messages: [{ role: "user", content: "continue" }] });
+  const headers = { "x-api-key": "one" };
+  const view = await latest(headers);
+  expect(view.used).toBe("test/b");
+  expect(view.decision.task).toBe("coding");
+  expect(view.decision.constraints).toBeUndefined();
+  expect(view.rows.filter(m => !m.reason).map(m => m.id)).toEqual(["test/b"]);
+  expect(view.rows.find(m => m.id === "test/a").reason).toBe("Context limit");
+  expect((await latest()).rows.map(m => m.id)).toEqual(["test/a"]);
+  ctx.tools = false;
+  expect((await latest(headers)).rows.every(m => m.reason)).toBe(true);
+  ctx.accounts = [];
+  expect((await latest(headers)).rows).toEqual([]);
+});
+
+it.each([
+  ["crew", "planning", "planning"], ["crew", "review", "review"],
+  ["crew", "coding", "coding"], ["crew", "unknown", "general"],
+  ["captain", "coding", "general"],
+])("respects only supported Crew phases for %s %s", async (role, phase, expected) => {
+  await crew({ messages: [{ role: "user", content: "continue" }] },
+    { "x-hiverouter-role": role, "x-hiverouter-task": phase });
+  expect((await latest()).decision.task).toBe(expected);
+});
+it("does not recommend failed attempts after fallback", async () => {
+  await crew({}, {}, async m => new Response(null, { status: m.id === "test/a" ? 502 : 200 }));
+  const view = await latest({ "x-api-key": "one" });
+  expect(view.used).toBe("test/b");
+  expect(view.rows.filter(m => !m.reason).map(m => m.id)).toEqual(["test/b"]);
+});
+it("requires fresh evidence after upgrading legacy decisions", async () => {
+  await crew({});
+  ctx.db.run("UPDATE auto_role_decisions SET detail=json_remove(detail,'$.constraints')");
+  expect(await latest()).toMatchObject({ missing: true, rows: [] });
+});
+it("does not trust unkeyed phase headers or treat background tools as Crew", async () => {
+  ctx.tools = true;
+  await crew({ tools: [{}] }, { "x-api-key": "", "x-hiverouter-task": "planning" });
+  expect((await latest()).decision).toMatchObject({ task: "general", role: "unknown" });
+});
+it("shows only the bound model for server-side continuation", async () => {
+  await crew({ previous_response_id: "ref" });
+  const view = await latest({ "x-api-key": "one" });
+  expect(view.rows.filter(m => !m.reason).map(m => m.id)).toEqual([view.used]);
+  expect(view.rows.some(m => m.reason === "Session continuity")).toBe(true);
+});
+it("temporarily skips unsupported routes without counting a quality sample", async () => {
+  await crew({}, {}, async m => m.id === "test/a"
+    ? Response.json({ error: { code: "model_not_found" } }, { status: 400 })
+    : new Response("ok"));
+  const view = await latest({ "x-api-key": "one" });
+  expect(view.rows.find(m => m.id === "test/a")).toMatchObject({ reason: "Connection cooldown", samples: 0 });
+  const send = vi.fn(async () => new Response("ok"));
+  await crew({}, {}, send);
+  expect(send.mock.calls[0][0].id).toBe("test/b");
+});

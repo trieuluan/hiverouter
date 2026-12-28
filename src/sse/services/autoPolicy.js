@@ -20,8 +20,8 @@ export function rankModels(
   for (const e of events) {
     if (["credits_exhausted", "in_flight_budget_exhausted", "router_translation_error", "empty_stream", "stream_interrupted"].includes(e.mode)) continue; // Account availability is tracked separately.
     const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
-    // A router transport failure affects short-term availability only.
-    if (e.mode === "router_transport_error") {
+    // Transport failures and unsupported routes affect availability only.
+    if (e.mode === "router_transport_error" || e.mode === "unsupported_model") {
       s.connectionUntil = Math.max(s.connectionUntil || 0, e.at + 60000);
       stats.set(e.model, s);
       continue;

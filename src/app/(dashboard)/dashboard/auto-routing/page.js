@@ -63,7 +63,7 @@ export default function AutoRouting() {
   const t = (en, vn) => (vi ? vn : en);
   const [client, setClient] = useState("*");
   const [role, setRole] = useState("");
-  const [request, setRequest] = useState({ policy: "balanced", task: "general" });
+  const [request, setRequest] = useState({ policy: "balanced", task: "latest" });
   const [data, setData] = useState(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(null);
@@ -83,7 +83,8 @@ export default function AutoRouting() {
     const ctl = new AbortController();
     const query = new URLSearchParams({ model: "auto/" + request.policy, task: request.task, role });
     if (client !== "*") query.set("client", client);
-    fetch("/api/routing?" + query, { signal: ctl.signal })
+    let timer;
+    const load = () => fetch("/api/routing?" + query, { signal: ctl.signal, cache: "no-store" })
       .then((r) => {
         if (!r.ok) throw Error();
         return r.json();
@@ -94,6 +95,7 @@ export default function AutoRouting() {
         // Keep the last visible offset even across a policy with no candidates.
         const list = viewport.current;
         if (list && list.scrollHeight > list.clientHeight) scrollTop.current = list.scrollTop;
+        setError("");
         setData({ ...json, policy: request.policy });
       })
       .catch(() => {
@@ -102,7 +104,15 @@ export default function AutoRouting() {
       .finally(() => {
         if (!ctl.signal.aborted) setLoading(false);
       });
-    return () => ctl.abort();
+    function poll() {
+      if (ctl.signal.aborted || request.task !== "latest") return;
+      timer = setTimeout(() => {
+        if (document.hidden) poll();
+        else load().finally(poll);
+      }, 15000);
+    }
+    load().finally(poll);
+    return () => { clearTimeout(timer); ctl.abort(); };
   }, [request, client, role]);
 
   useLayoutEffect(() => {
@@ -125,7 +135,7 @@ export default function AutoRouting() {
       if (deck && (key === "autoRouting" || key === "autoMaxPrice")) {
         window.parent.postMessage({ type: "hiverouter:changed" }, deck.origin);
       }
-      if (key === "autoMaxPrice") {
+      if (key === "autoMaxPrice" || key === "autoRouting" || key === "autoLearning") {
         setLimit(null);
         refresh();
       }
@@ -137,9 +147,10 @@ export default function AutoRouting() {
     }
   }
   const enabled = data?.autoRouting;
-  const selected = data?.rows.find((m) => !m.reason);
+  const [showExcluded, setShowExcluded] = useState(false);
+  const selected = data?.rows.find((m) => !m.reason && m.id === data.used);
   const query = search.trim().toLowerCase();
-  const rows = data?.rows.filter((m) => m.id.toLowerCase().includes(query));
+  const rows = data?.rows.filter((m) => (showExcluded || !m.reason) && m.id.toLowerCase().includes(query));
   const labels = vi
     ? ["Cân bằng", "Nhanh", "Tiết kiệm", "Tốt nhất", "Miễn phí", "Cục bộ"]
     : ["Balanced", "Fast", "Economy", "Best", "Free", "Local"];
@@ -185,6 +196,9 @@ export default function AutoRouting() {
           "Connection cooldown": "Tạm bỏ qua do lỗi kết nối",
           "Quality cooldown": "Tạm nghỉ sau các đánh giá không đạt",
           "Quota cooldown": "Đang chờ hạn mức",
+          "Session continuity": "Cần giữ phiên hiện tại",
+          "Failed this request": "Đã lỗi ở lượt này",
+          "Duplicate route": "Trùng tuyến",
           "Context limit": "Vượt giới hạn ngữ cảnh",
           "Missing vision": "Không hỗ trợ ảnh",
           "Missing tools": "Không hỗ trợ công cụ",
@@ -513,13 +527,14 @@ export default function AutoRouting() {
               </select>
             </label>
             <label className={muted + " flex gap-2 items-center"}>
-              {t("Preview task", "Tác vụ xem trước")}
+              {t("Ranking scope", "Phạm vi xếp hạng")}
               <select
                 className={button + " bg-surface text-text"}
                 value={task}
                 disabled={busy}
                 onChange={(e) => refresh(policy, e.target.value)}
               >
+                <option value="latest">{t("Latest request", "Yêu cầu gần nhất")}</option>
                 {tasks.map((item, i) => (
                   <option key={item} value={item}>
                     {
@@ -556,7 +571,11 @@ export default function AutoRouting() {
             </div>
             <div className="grid gap-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
               <strong title={selected?.id} className="font-mono truncate">
-                {selected?.id || t("No eligible model", "Không có model phù hợp")}
+                {selected ? t("Used last", "Vừa sử dụng") + " · " + selected.id
+                  : data.missing ? t("Waiting for routing data", "Chờ dữ liệu định tuyến")
+                  : !data.rows.some(m => !m.reason) ? t("No eligible model", "Không có model phù hợp")
+                  : data.runtime ? t("Available alternatives", "Các model có thể thay thế")
+                  : t("Simulation only", "Chỉ mô phỏng")}
               </strong>
               <span className={muted + " truncate min-h-4"}>
                 {selected && (
@@ -650,12 +669,18 @@ export default function AutoRouting() {
           <section aria-busy={loading} className={card + " overflow-hidden"}>
             <div className="flex flex-wrap items-center justify-between gap-3 p-3">
               <h2 className="font-medium">
-                {t("Model ranking", "Xếp hạng model")}{" "}
+                {data.runtime ? t("Eligible for the latest request", "Phù hợp với yêu cầu gần nhất") : t("Simulation by task", "Mô phỏng theo tác vụ")}{" "}
                 <span className={muted}>
                   {data.rows.filter((m) => !m.reason).length}/{data.rows.length}{" "}
                   {t("eligible", "đủ điều kiện")}
                 </span>
               </h2>
+              {data.rows.some(m => m.reason) && (
+                <label className={muted + " flex items-center gap-2"}>
+                  <input type="checkbox" checked={showExcluded} onChange={e => setShowExcluded(e.target.checked)} />
+                  {t("Show excluded models", "Hiện model bị loại")}
+                </label>
+              )}
               <input
                 type="search"
                 value={search}
@@ -725,13 +750,13 @@ export default function AutoRouting() {
                         }
                       >
                         {reason(m.reason) ||
-                          (selected === m ? t("Suggested", "Đề xuất") : t("Eligible", "Đủ điều kiện"))}
+                          (selected === m ? t("Used last", "Vừa sử dụng") : t("Eligible", "Đủ điều kiện"))}
                       </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
-              {!rows.length && <p className="p-4">{t("No matching models", "Không tìm thấy model")}</p>}
+              {!rows.length && <p className="p-4">{data.missing ? t("No current routing data. Check access or wait for a new Auto request.", "Chưa có dữ liệu định tuyến phù hợp. Kiểm tra quyền truy cập hoặc chờ lượt Auto mới.") : t("No matching models", "Không tìm thấy model")}</p>}
             </div>
           </section>
         </>
