@@ -1,3 +1,9 @@
+# v0.6.19 (2026-12-28)
+
+- Background routing checks fresh account and model quota before dispatch, reserving capacity for interactive work. The authenticated capabilities endpoint exposes availability without sending inference requests.
+- Auto can switch models on explicit unsupported-model rejections while protecting active tool continuations from duplicate requests.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.19` and restart HiveRouter.
+
 # v0.6.18 (2026-12-28)
 
 - Auto classifies the latest user request separately from workspace notes and tool results. Routing logs show the task and its source without recording prompt text.
