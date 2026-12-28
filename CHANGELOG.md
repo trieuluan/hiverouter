@@ -1,3 +1,9 @@
+# v0.6.18 (2026-12-28)
+
+- Auto classifies the latest user request separately from workspace notes and tool results. Routing logs show the task and its source without recording prompt text.
+- Combo fallback preserves conversation history and tool IDs across providers. Auto guards against replay when a note follows an unfinished tool exchange.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.18` and restart HiveRouter.
+
 # v0.6.17 (2026-12-28)
 
 - Auto Routing combines recent calls across API keys by default. Filter by key and role to inspect Captain, Crew or unlabelled traffic.
