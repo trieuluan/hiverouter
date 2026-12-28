@@ -1,3 +1,9 @@
+# v0.6.23 (2026-12-28)
+
+- Operational Auto routing skips historical task ratings and exploration while preserving provider health and quota checks.
+- Respect requested output limits for tool calls to avoid unnecessary capacity errors. Thinking budgets still apply.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.23` and restart HiveRouter.
+
 # v0.6.22 (2026-12-28)
 
 - Estimate image context from pixel dimensions and preserve image tool results across Responses and Chat conversions.
