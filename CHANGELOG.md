@@ -1,3 +1,10 @@
+# v0.6.24 (2026-12-29)
+
+- Auto Routing now filters models using the latest request's context, tools, images, access and live availability. Show exclusions on demand or simulate a different task.
+- Identify the last successful model and respect Crew planning, implementation and review signals.
+- Temporarily skip unsupported routes without penalizing model quality.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.24` and restart HiveRouter.
+
 # v0.6.23 (2026-12-28)
 
 - Operational Auto routing skips historical task ratings and exploration while preserving provider health and quota checks.
