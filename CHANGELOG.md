@@ -1,3 +1,9 @@
+# v0.6.26 (2026-12-29)
+
+- Choose providers or individual models for Auto Routing. Apply the same eligibility checks to Auto backup combos and keep direct selections unchanged.
+- Keep eligible session models stable and check role, effort, thinking and tool requirements before dispatch.
+- Preserve completed tool results on safe fallback after a verified feature rejection. Avoid retrying partial output or unfinished tool calls.
+
 # v0.6.25 (2026-12-29)
 
 - Auto and combo routing can switch models after a verified rate limit refusal while preserving completed tool results.
