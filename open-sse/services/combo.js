@@ -500,7 +500,10 @@ export async function handleComboChat({
     log.info("COMBO", `Trying model ${i + 1}/${attempts.length}: ${modelStr}`);
 
     try {
-      const result = defer ? await run(body, modelStr, defer) : await run(body, modelStr);
+      // Provider translators may mutate nested messages and tool schemas.
+      // Each candidate starts with the original history, including tool IDs.
+      const attemptBody = attempts.length > 1 || defer ? structuredClone(body) : body;
+      const result = defer ? await run(attemptBody, modelStr, defer) : await run(attemptBody, modelStr);
       if ((!isExhausted(result) && result.headers?.get?.("x-should-retry") === "false") ||
           (paymentOnly && !isPreflight(result))) return result;
 

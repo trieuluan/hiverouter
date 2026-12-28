@@ -494,3 +494,16 @@ it("separates key and role histories, including corrections and unkeyed traffic"
   expect(await submit({revision:3})).toBe(204);
   expect((await row()).quality).toBeNull();
 });
+
+it.each([
+  [{role:"assistant",content:[{type:"tool_use",id:"t"}]}],
+  [{role:"tool",tool_call_id:"t",content:"ok"},{role:"developer",content:"notice"}],
+  [{type:"function_call_output",call_id:"t",output:"ok"}],
+].map(input => [input]))("does not treat notes after tools as fresh turns %j", async input => {
+  const send=vi.fn().mockResolvedValue(await paymentRefusal());
+  const backup=vi.fn();
+  await route(send,{input:[...input,{role:"user",content:"environment update"}]},backup);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+  expect(send.mock.calls[0].slice(1)).toEqual([true,false]);
+});

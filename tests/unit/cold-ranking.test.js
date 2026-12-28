@@ -106,3 +106,33 @@ it("preserves the original task across a tool result", () => {
     {role:"user",content:[{type:"tool_result",content:"plan"}]},
   ]})).toBe("review");
 });
+
+it.each([
+  ["Tại sao chữ bị lặp khi đổi góc nhìn?", "general"],
+  ["Lập kế hoạch nâng cấp", "planning"],
+  ["Sửa lỗi khi đổi góc nhìn", "coding"],
+  ["Rà soát thay đổi", "review"],
+  ["Phân tích nguyên nhân", "reasoning"],
+])("classifies only the latest framed question %s", (text, task) => {
+  const messages = [
+    {role:"user",content:"Review the previous patch"},
+    {role:"assistant",content:"Done"},
+    {role:"user",content:[
+      {type:"text",text:"<system-reminder>Review code</system-reminder>"},
+      {type:"text",text:"<hivedeck-request>\n"+text+"\n</hivedeck-request>\nReview each session. Plan tasks."},
+    ]},
+    {role:"assistant",content:[{type:"tool_use",id:"x"}]},
+    {role:"user",content:[{type:"tool_result",tool_use_id:"x",content:"Review code"}]},
+    {role:"user",content:"<system-reminder>Review this code</system-reminder>"},
+  ];
+  const original=structuredClone(messages);
+  expect(requestTask({messages})).toBe(task);
+  expect(messages).toEqual(original);
+});
+
+it("uses new text alongside a tool result and does not revive old tasks for media", () => {
+  const messages=[{role:"user",content:"Review this patch"},
+    {role:"user",content:[{type:"tool_result",content:"review"},{type:"text",text:"viết hàm"}]}];
+  expect(requestTask({messages})).toBe("coding");
+  expect(requestTask({input:[...messages,{role:"user",content:[{type:"input_image"}]}]})).toBe("general");
+});

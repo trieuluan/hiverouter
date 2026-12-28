@@ -1,23 +1,50 @@
 export const tasks = ["general", "coding", "planning", "review", "reasoning"];
 
-export function requestTask(body) {
-  const items = body.messages ?? body.input;
-  // The last Anthropic user message may contain only a tool result.
-  // Preserve the task of the user instruction, ignoring tool payloads.
-  const content = Array.isArray(items)
-    ? items.findLast(
-        (m) =>
-          m?.role === "user" &&
-          !(Array.isArray(m.content) && m.content.some((part) => part?.type === "tool_result")),
-      )?.content
-    : items;
-  const text = (
-    Array.isArray(content)
-      ? content.map((part) => (typeof part === "string" ? part : part?.text)).join(" ")
-      : String(content ?? "")
-  )
-    .slice(0, 2048)
-    .toLowerCase();
+// Extract routing hints only. Never rewrite the conversation or infer permission
+// from an in-band marker. Native clients can interleave notes and tool outputs.
+function userText(content) {
+  const blocks = Array.isArray(content) ? content : [content];
+  const text = blocks.map(part => {
+    if (typeof part === "string") return part;
+    if (part?.type && !["text", "input_text"].includes(part.type)) return "";
+    return typeof part?.text === "string" ? part.text : "";
+  }).join("\n");
+  // Scan once even with many unmatched tags in pasted logs.
+  let start = -1, cursor = 0;
+  const kept = [];
+  for (const match of text.matchAll(/<\/?system-reminder>/gi)) {
+    if (match[0][1] !== "/") {
+      if (start < 0) start = match.index;
+    } else if (start >= 0) {
+      kept.push(text.slice(cursor, start));
+      cursor = match.index + match[0].length;
+      start = -1;
+    }
+  }
+  kept.push(text.slice(cursor));
+  return kept.join(" ").trim();
+}
+
+export function taskInput(body) {
+  const input = body.messages ?? body.input;
+  const turns = Array.isArray(input) ? input : [{ role: "user", content: input }];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const msg = turns[i];
+    if (msg?.role !== "user" || (msg.type && msg.type !== "message")) continue;
+    const text = userText(msg.content);
+    const framed = text.match(/^<hivedeck-request>([\s\S]*?)<\/hivedeck-request>/);
+    if (framed) return { text: framed[1].trim(), source: "request" };
+    if (text) return { text, source: "user" };
+    // An image-only question is new. Do not classify it using an older prompt.
+    if (Array.isArray(msg.content) && msg.content.some(p =>
+      ["image", "image_url", "input_image", "document", "input_file"].includes(p?.type)))
+      return { text: "", source: "media" };
+  }
+  return { text: "", source: "none" };
+}
+
+export function requestTask(body, input = taskInput(body)) {
+  const text = input.text.slice(0, 2048).toLowerCase();
   if (/\b(review|audit|critique)\b|rà soát|đánh giá code/.test(text)) return "review";
   if (/\b(plan|planning|roadmap|architecture)\b|kế hoạch|kiến trúc/.test(text)) return "planning";
   if (

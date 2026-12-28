@@ -2,7 +2,7 @@ import { quotaBlocked } from "./autoQuota.js";
 import { isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
-import { requestTask } from "./coldRanking.js";
+import { requestTask, taskInput } from "./coldRanking.js";
 import { readFile } from "node:fs/promises";
 import { DATA_DIR } from "@/lib/dataDir.js";
 
@@ -175,7 +175,18 @@ function continuityReason(body) {
         msg.content.every((part) => ["text", "input_text"].includes(part?.type) ||
           (!note && ["image", "input_image", "image_url", "document"].includes(part?.type))))) return "unknown";
     if (note) continue;
-    return msg.role === "user" ? null : "unfinished_turn";
+    if (msg.role !== "user") return "unfinished_turn";
+    // A client can append a separate user-role environment note while a tool
+    // exchange is pending. Only a normal assistant turn closes that exchange.
+    for (let j = i - 1; j >= 0; j--) {
+      const prev = messages[j];
+      if (!prev) return "unknown";
+      if (prev.role === "tool" || prev.role === "function" || prev.tool_call_id ||
+          prev.tool_calls?.length || prev.function_call || toolPart(prev) ||
+          (Array.isArray(prev.content) && prev.content.some(toolPart))) return "tool_exchange";
+      if (prev.role === "assistant") break;
+    }
+    return null;
   }
   return messages.length ? "unknown" : null;
 }
@@ -215,7 +226,9 @@ export async function dispatchAuto({
   // Never log request bodies, API keys, session identifiers or upstream errors.
   const decision = (action, fields = {}) =>
     log.info("AUTO", JSON.stringify({ trace, policy, action, ...fields }));
-  decision("start");
+  const input = taskInput(body);
+  const task = requestTask(body, input);
+  decision("start", { task, source: input.source });
   const client = await clientId(request);
   const label = client && request.headers.get("x-hiverouter-role");
   const role = ["captain", "crew"].includes(label) ? label : "unknown";
@@ -231,7 +244,6 @@ export async function dispatchAuto({
   const budget =
     Math.ceil(size / 4) +
     Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
-  const task = requestTask(body);
   const excluded = new Set();
   const ranked = await candidates(
     {

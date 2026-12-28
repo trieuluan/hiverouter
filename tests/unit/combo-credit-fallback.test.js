@@ -45,3 +45,33 @@ it("advances a protected combo only for an explicit upstream quota denial", asyn
   expect(result).toBe(success);
   expect(handleSingleModel).toHaveBeenCalledTimes(2);
 });
+
+it("isolates translated tool history on a confirmed preflight fallback", async () => {
+  const { executeWithCredit } = await import("../../open-sse/services/creditRecovery.js");
+  const { response } = await executeWithCredit(async () => ({
+    response: Response.json({error:{details:{disabled_reason:"out_of_credits"}}},{status:429}),
+  }), {body:{}});
+  const body = {messages:[
+    {role:"user", content:"Earlier status?"},
+    {role:"assistant", content:"Done"},
+    {role:"user", content:"Find the total"},
+    {role:"assistant", content:[{type:"tool_use", id:"id",name:"sum",input:{a:2,b:5}}]},
+    {role:"user",content:[{type:"tool_result",tool_use_id:"id",content:"7"}]},
+  ]};
+  const original=structuredClone(body);
+  const handleSingleModel=vi.fn()
+    .mockImplementationOnce(async b => {
+      b.messages[3].content[0].id="translated";
+      b.messages.pop();
+      return response;
+    })
+    .mockImplementationOnce(async b => {
+      expect(b).toEqual(original);
+      return new Response("7");
+    });
+  const result=await handleComboChat({body,models:["first/a","second/b"],handleSingleModel,
+    paymentOnly:true,log:{info:vi.fn(),warn:vi.fn()},comboName:"isolation",comboStrategy:"fallback"});
+  expect(await result.text()).toBe("7");
+  expect(handleSingleModel).toHaveBeenCalledTimes(2);
+  expect(body).toEqual(original);
+});
