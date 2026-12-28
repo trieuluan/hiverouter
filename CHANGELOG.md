@@ -1,3 +1,9 @@
+# v0.6.28 (2026-12-29)
+
+- Choose a model once in Combo or Auto Routing. Switch to its declared extended context when needed and allowed.
+- Show standard and extended windows separately from recent input sizes. Distinguish review models in the Combo picker.
+- Compare newer releases within compatible model families in Best and avoid duplicate backend attempts across context aliases.
+
 # v0.6.27 (2026-12-29)
 
 - Separate the last successful route from Auto rankings. Session continuity adds no points and equally ranked models share a position.
