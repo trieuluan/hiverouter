@@ -43,7 +43,7 @@ it("verified feedback can override novelty for one task without overriding locks
   const opts = { ...best, task: "planning" };
   expect(rankModels(pool, events, opts)[0].id).toBe(pool[0].id);
   expect(rankModels(pool, events, best)[0].id).toBe(pool.at(-1).id);
-  expect(rankModels(pool, events, { ...opts, sticky: pool[1].id })[0].id).toBe(pool[1].id);
+  expect(rankModels(pool, events, { ...opts, sticky: pool[1].id })[0].id).toBe(pool[0].id);
   expect(rankModels(pool, events, { ...opts, maxPrice: 24, sticky: pool[1].id })[0].price).toBe(24);
 });
 it("classifies the last user turn, including content blocks", () => {
@@ -148,7 +148,7 @@ it("uses family evidence only as a hint and promotes exact verified quality", ()
     expect(rows[1].ranking).toMatchObject({tier:"light",benchmark:null,verified:0});
     const events = Array(10).fill({model:models[0].id,ms:2,at:1,task:"coding",verdict:"pass",ok:1,status:200});
     expect(rankModels(models,events,opts)[0].id).toBe(models[0].id);
-    expect(rankModels(models,[],{...opts,sticky:models[0].id})[0].id).toBe(models[0].id);
+    expect(rankModels(models,[],{...opts,sticky:models[0].id})[0].id).toBe(models[1].id);
   }
   expect(rankModels(models,[],{policy:"balanced",hints})[0].id).toBe(models[0].id);
 });

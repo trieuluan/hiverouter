@@ -110,23 +110,36 @@ export async function candidates(options, access, client, unavailable = null, pa
     options.catalog?.push({ provider, model, id: m.id });
     if (!inScope(options.scope, provider, model)) continue;
     const key = provider + "/" + model;
+    const backend = JSON.stringify([provider, m.upstreamModelId || model]);
+    const reject = incompatibility => {
+      unavailable?.add(key);
+      if (options.includeUnavailable || incompatibility.startsWith("Missing ") || incompatibility === "Review only") {
+        pool.push({ id: m.id, provider, model, backend, incompatibility });
+      }
+    };
+    if (m.quotaFamily === "review" && options.task && options.task !== "review") {
+      reject("Review only");
+      continue;
+    }
     const missing = incompatible(key, m.capabilities, options.features);
     if (missing) {
-      unavailable?.add(key);
-      pool.push({ id: m.id, provider, model, incompatibility: "Missing " + missing });
+      reject("Missing " + missing);
       continue;
     }
     const until = budgetUntil(provider);
     if (until) {
       paused?.set(provider, until);
-      unavailable?.add(provider + "/" + model);
+      reject("Budget reserved");
       continue;
     }
     if (accounts.every(c => quotaBlocked(c, model) || isModelLockActive(c, model))) {
-      unavailable?.add(provider + "/" + model);
+      reject("Quota cooldown");
       continue;
     }
-    if (options.background && !accounts.every(c => capacity(c.id, model).state === "available")) continue;
+    if (options.background && !accounts.every(c => capacity(c.id, model).state === "available")) {
+      reject("Capacity unavailable");
+      continue;
+    }
     const rates = await getPricingForModel(provider, model);
     const price =
       Number.isFinite(rates?.input) && Number.isFinite(rates.output) ? rates.input + rates.output : null;
@@ -140,6 +153,7 @@ export async function candidates(options, access, client, unavailable = null, pa
       id: m.id,
       provider,
       model,
+      backend,
       price,
       local,
       free: price === 0 && isFreeModel(model),
@@ -272,13 +286,21 @@ export async function dispatchAuto({
   const completed = continuity === "completed_tool";
   const canReduce = !continuity || completed;
   const pick = !operational && policy !== "best" && !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
-  const ordered = pick ? [pick.model, ...ranked] : ranked;
+  const preferred = pick?.model ?? (pin && ranked.find(m => m.id === pin.id && !m.reason));
+  const ordered = preferred ? [preferred, ...ranked.filter(m => m !== preferred)] : ranked;
   const attempts = [];
   const seen = new Set();
+  // Let the preferred alias represent its backend in both Auto and the backup combo.
+  const backends = new Set();
   for (const m of ordered) {
     const key = m.provider + "/" + m.model;
     if (m.reason === "Context limit" || m.reason?.startsWith("Missing ") || m.reason === "Quota cooldown" || m.reason === "Connection cooldown" || m.reason === "Quality cooldown") excluded.add(key);
     if (m.reason || excluded.has(key) || seen.has(key)) continue;
+    if (backends.has(m.backend)) {
+      excluded.add(key);
+      continue;
+    }
+    backends.add(m.backend);
     seen.add(key);
     attempts.push(m);
   }
@@ -286,7 +308,12 @@ export async function dispatchAuto({
   const summary = m => ({
     model: m.id, score: m.score, ranking: m.ranking, samples: m.samples, ms: m.ms, price: m.price,
   });
-  const detail = { role, task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
+  const leaders = new Map();
+  for (const m of ranked) {
+    if (!m.reason && !leaders.has(m.backend)) leaders.set(m.backend, summary(m));
+    if (leaders.size === 3) break;
+  }
+  const detail = { role, task, attempts: [], excluded: {}, alternatives: [...leaders.values()] };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
   if (paused.size) detail.paused = Object.fromEntries(paused);
   detail.constraints = constraints;
@@ -350,7 +377,7 @@ export async function dispatchAuto({
     decision("stop", { reason: detail.blocked, guard: continuity, cause: detail.pinReason, budget, images });
     return fail(detail.blocked);
   }
-  for (let index = 0; index < maxAttempts; index++) {
+  for (let index = 0; index < maxAttempts && index < attempts.length; index++) {
     const m = attempts[index];
     if (request.signal?.aborted) {
       decision("stop", { reason: "aborted" });

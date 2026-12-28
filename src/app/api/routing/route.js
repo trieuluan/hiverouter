@@ -3,7 +3,7 @@ import { tasks } from "@/sse/services/coldRanking.js";
 import { getApiKeys } from "@/lib/db/repos/apiKeysRepo.js";
 import { accessForRecord, extractClientApiKey, getKeyAccessContext } from "@/sse/services/keyAccess.js";
 import { candidates, clientId, store } from "@/sse/services/autoRouting.js";
-import { autoPolicy } from "@/sse/services/autoPolicy.js";
+import { autoPolicy, compareRank } from "@/sse/services/autoPolicy.js";
 import { getSettings } from "@/lib/localDb";
 export async function GET(request) {
   const policy = autoPolicy(new URL(request.url).searchParams.get("model") || "auto");
@@ -47,7 +47,7 @@ export async function GET(request) {
   // them with an unrestricted catalog, even when no client filter is set.
   const missing = runtime && (!constraints || !settings.autoRouting || unavailable || access?.denied);
   const ranked = missing || unavailable ? [] : await candidates({
-    ...constraints, policy, task: runtime ? detail.task : task,
+    ...constraints, includeUnavailable: true, policy, task: runtime ? detail.task : task,
     role: runtime ? saved.role : role, scope: settings.autoScope, maxPrice: settings.autoMaxPrice,
   }, access, scope);
   const attempts = detail?.attempts ?? [];
@@ -56,24 +56,47 @@ export async function GET(request) {
   const restricted = runtime && detail?.guard && detail.guard !== "completed_tool";
   const failed = new Set(runtime ? attempts.filter(a => a.status >= 400).map(a => a.model) : []);
   const seen = new Set();
+  const failedBackends = new Set(ranked.filter(m => failed.has(m.id)).map(m => m.backend));
+  let previous;
+  let eligible = 0;
+  let rank = 0;
   const rows = ranked.map(m => {
-    const key = JSON.stringify([m.provider, m.model]);
+    const key = m.backend ?? JSON.stringify([m.provider, m.model]);
     let reason = m.reason;
     if (!reason && restricted && (detail.blocked === "pinned_model_unavailable" ||
         m.id !== (constraints.sticky ?? attempts[0]?.model))) reason = "Session continuity";
     if (!reason && failed.has(m.id)) reason = "Failed this request";
+    if (!reason && m.backend && failedBackends.has(key)) reason = "Backend failed";
     if (!reason && seen.has(key)) reason = "Duplicate route";
-    if (!reason) seen.add(key);
-    return { ...m, reason };
+    if (!reason) {
+      seen.add(key);
+      eligible++;
+      if (!previous || compareRank(previous, m)) rank = eligible;
+      previous = m;
+    }
+    return { ...m, reason, rank: reason ? null : rank };
   });
+  // Only the administrator can see configured IDs absent from the authorized pool.
+  if (!caller && !missing && !unavailable) {
+    const present = new Set(rows.map(m => JSON.stringify([m.provider, m.model])));
+    for (const { provider, models } of settings.autoScope ?? []) {
+      for (const model of models ?? []) {
+        const key = JSON.stringify([provider, model]);
+        if (present.has(key)) continue;
+        present.add(key);
+        rows.push({ id: provider + "/" + model, reason: "Unavailable or restricted", rank: null, samples: 0 });
+      }
+    }
+  }
   if (detail) delete detail.constraints;
   return Response.json({
     keys: keys.map(({id,name}) => ({ id, name })),
     decision: saved ? { at: saved.at, ...detail } : null,
     runtime, used, missing: Boolean(missing),
     task,
-    rows: rows.map(({ id, samples, ms, price, reason, quality, ranking }) => ({
+    rows: rows.map(({ id, rank, samples, ms, price, reason, quality, ranking }) => ({
       id,
+      rank,
       samples,
       ms,
       price,

@@ -17,7 +17,7 @@ vi.mock("@/lib/localDb", () => ({
   getPricingForModel: async () => null,
 }));
 vi.mock("@/app/api/v1/models/route.js", () => ({
-  buildModelsList: async () => [
+  buildModelsList: async () => ctx.models ?? [
     { id: "test/a", capabilities: { tools: ctx.tools } },
     { id: "test/b", capabilities: { tools: ctx.tools, vision: ctx.vision }, context_length: ctx.window },
     ...(ctx.more ? [{ id: "test/c" }] : []),
@@ -39,6 +39,7 @@ import { dispatchAuto, candidates, store } from "../../src/sse/services/autoRout
 import { GET } from "../../src/app/api/routing/route.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
+  ctx.models = null;
   ctx.accounts = null;
   ctx.vision = ctx.window = undefined;
   ctx.local = ctx.more = false;
@@ -850,4 +851,39 @@ it.each([{usage:{output_tokens:1}}, {choices:[]}, {type:"other"}])("never retrie
   const send = vi.fn(async () => response);
   expect((await route(send, completedTool)).status).toBe(400);
   expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a session on its eligible model without promoting it in the ranking", async () => {
+  const send = vi.fn(async () => new Response("ok"));
+  const sessionId = crypto.randomUUID();
+  await route(send, {}, null, { sessionId, access: ["test/b"] });
+  ctx.models = [{ id: "test/a", capabilities: { qualityTier: "high" } }, { id: "test/b" }];
+  await route(send, {}, null, { sessionId });
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/b", "test/b"]);
+  const decision = JSON.parse(ctx.db.get("SELECT detail FROM auto_decisions").detail);
+  expect(decision.attempts[0]).toMatchObject({ mode: "pinned", score: 0 });
+  expect(decision.alternatives[0].model).toBe("test/a");
+});
+
+it("deduplicates upstream aliases in Auto and backup without merging independent providers", async () => {
+  ctx.more = true;
+  ctx.models = ["test/a", "test/b", "vendor/a"].map(id => ({ id, upstreamModelId: "shared" }));
+  const send = vi.fn(async () => new Response(null, { status: 502 }));
+  const backup = vi.fn(async (excluded, decision, continuation, eligible) => {
+    expect(excluded.has("test/b")).toBe(true);
+    expect(eligible.has("test/b")).toBe(false);
+    return new Response("backup");
+  });
+  await route(send, {}, backup);
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/a", "vendor/a"]);
+  expect(backup).toHaveBeenCalledOnce();
+});
+
+it("uses review metadata and assigns equal ranks to ties in stable catalog order", async () => {
+  ctx.models = [{id:"test/z"}, {id:"test/a"}, {id:"test/custom",quotaFamily:"review"}];
+  const rows = async task => (await (await GET(new Request("http://localhost/api/routing?model=auto/best&task=" + task))).json()).rows;
+  expect((await rows("general")).map(m => [m.id, m.rank, m.reason])).toEqual([
+    ["test/z",1,null], ["test/a",1,null], ["test/custom",null,"Review only"],
+  ]);
+  expect((await rows("review")).every(m => m.rank === 1)).toBe(true);
 });

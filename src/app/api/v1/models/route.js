@@ -761,6 +761,11 @@ export async function buildModelsList(kindFilter, options = {}) {
           } : caps;
         }
         const meta = codexMetadata.get(modelId);
+        if (options.autoOnly) {
+          const entry = providerModels.find(item => item.id === modelId);
+          model.upstreamModelId = meta?.upstreamModelId || liveModel?.upstreamModelId || entry?.upstreamModelId;
+          model.quotaFamily = meta?.quotaFamily || liveModel?.quotaFamily || entry?.quotaFamily;
+        }
         if (meta && caps) model.capabilities = {
           ...model.capabilities,
           ...(meta.contextLength && { contextWindow: meta.contextLength }),

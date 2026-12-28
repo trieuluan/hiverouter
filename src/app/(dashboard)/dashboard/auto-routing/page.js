@@ -150,7 +150,7 @@ export default function AutoRouting() {
   }
   const enabled = data?.autoRouting;
   const [showExcluded, setShowExcluded] = useState(false);
-  const selected = data?.rows.find((m) => !m.reason && m.id === data.used);
+  const selected = data?.rows.find((m) => m.id === data.used);
   const query = search.trim().toLowerCase();
   const rows = data?.rows.filter((m) => (showExcluded || !m.reason) && m.id.toLowerCase().includes(query));
   const labels = vi
@@ -198,6 +198,11 @@ export default function AutoRouting() {
           "Connection cooldown": "Tạm bỏ qua do lỗi kết nối",
           "Quality cooldown": "Tạm nghỉ sau các đánh giá không đạt",
           "Quota cooldown": "Đang chờ hạn mức",
+          "Review only": "Chỉ dành cho review",
+          "Backend failed": "Cùng backend với tuyến đã lỗi",
+          "Budget reserved": "Ngân sách đang được giữ",
+          "Capacity unavailable": "Chưa đủ dung lượng",
+          "Unavailable or restricted": "Không khả dụng hoặc bị giới hạn quyền",
           "Session continuity": "Cần giữ phiên hiện tại",
           "Failed this request": "Đã lỗi ở lượt này",
           "Duplicate route": "Trùng tuyến",
@@ -266,8 +271,8 @@ export default function AutoRouting() {
     const r = m.ranking;
     if (!r || m.reason) return null;
     const signals = [
-      tierLabel(r),
-      r.pinned && t("Session pinned", "Giữ model của phiên"),
+      data.policy !== "fast" && tierLabel(r),
+      data.policy === "fast" && m.ms == null && t("No successful sample", "Chưa có mẫu thành công"),
       r.history > 0 && t("Task history", "Lịch sử tác vụ") + " " + Math.round(r.history * 100) + "%",
       r.benchmark != null && r.benchmarkSource + " · " + r.benchmarkTask + " " + (100 * r.benchmark).toFixed(1) + "%",
       r.benchmark == null && r.position &&
@@ -277,8 +282,8 @@ export default function AutoRouting() {
       r.tools && t("Tool support", "Có công cụ"),
       r.reasoning && t("Reasoning", "Suy luận"),
       r.points.reliability < 0 && t("Recent errors", "Gần đây có lỗi"),
-      m.samples > 0 && latency(m),
-      data.policy !== "best" && (m.price == null ? t("Price unknown", "Chưa rõ giá") : price(m.price)),
+      data.policy !== "best" && m.ms != null && latency(m),
+      !["best", "fast"].includes(data.policy) && (m.price == null ? t("Price unknown", "Chưa rõ giá") : price(m.price)),
     ].filter(Boolean);
     return (
       <details className={"mt-1 font-sans font-normal break-normal " + muted}>
@@ -294,10 +299,10 @@ export default function AutoRouting() {
           <dl className="grid grid-cols-[1fr_auto] gap-x-4 my-2 tabular-nums">
             {Object.entries({
               quality: t("Quality vs. baseline", "Chất lượng so với mức gốc"),
-              speed: m.samples ? t("Latency", "Độ trễ") : t("Default latency", "Độ trễ mặc định"),
+              speed: m.ms != null ? t("Latency", "Độ trễ") : t("No measured latency", "Chưa đo được độ trễ"),
               price: t("Price", "Giá"),
               reliability: t("Errors", "Lỗi"),
-              session: t("Session", "Phiên"),
+
             }).map(
               ([key, label]) =>
                 r.points[key] !== 0 && (
@@ -316,10 +321,10 @@ export default function AutoRouting() {
             {t("Verified history weight", "Trọng số lịch sử đã xác minh")} {Math.round(r.history * 100)}%
           </p>
           <p>
-            {t("Ranking score", "Điểm xếp hạng")} {r.score.toFixed(3)} ·{" "}
+            {t("Ranking score", "Điểm xếp hạng")} {(r.score - (r.points.session || 0)).toFixed(3)} ·{" "}
             {data.policy === "best"
               ? t("Ties use evidence, then reliability", "Bằng điểm thì xét bằng chứng, sau đó đến độ tin cậy")
-              : t("Price included", "Đã tính chi phí")}
+              : data.policy === "fast" ? t("Latency and errors", "Độ trễ và tỷ lệ lỗi") : t("Price included", "Đã tính chi phí")}
           </p>
           <p>{t("Final tie-break by model ID.", "Cuối cùng xếp theo mã model nếu vẫn bằng điểm.")}</p>
         </div>
@@ -346,6 +351,12 @@ export default function AutoRouting() {
           {t("Best ranks by quality. Price and latency do not affect the score. Active sessions can keep their model.",
             "Best xếp theo chất lượng. Giá và độ trễ không tính vào điểm. Phiên đang dùng tool có thể giữ model cũ.")}
         </p>}
+        {data.policy === "balanced" && <p className={muted}>
+          {t("Balanced weighs quality, latency, errors and price.", "Cân bằng xét chất lượng, độ trễ, tỷ lệ lỗi và giá.")}
+        </p>}
+        {data.policy === "fast" && <p className={muted}>
+          {t("Fast uses successful response times and error rates.", "Nhanh xét thời gian phản hồi thành công và tỷ lệ lỗi.")}
+        </p>}
         {Object.entries(d.paused ?? {}).map(([provider, until]) => <p key={provider} className="text-amber-600">
           {provider} · {t("Budget reserved until", "Ngân sách tạm giữ đến")} {new Date(until).toLocaleTimeString()}
         </p>)}
@@ -368,7 +379,7 @@ export default function AutoRouting() {
               })[m.reason] ?? m.reason}
               {m.retryAt && <> · {t("Retry after", "Thử lại sau")} {new Date(m.retryAt).toLocaleTimeString()}</>}
             </p>}
-            <p className={muted}>{t("Score", "Điểm")} {m.score.toFixed(3)} · {m.ranking.verified} {t("verified", "đã xác minh")}
+            <p className={muted}>{t("Score", "Điểm")} {(m.score - (m.ranking?.points?.session || 0)).toFixed(3)} · {m.ranking.verified} {t("verified", "đã xác minh")}
               {m.ranking.verified === 0 && m.ranking.benchmark == null && t(" · Estimated from capabilities and version", " · Ước tính từ khả năng và phiên bản")}
             </p>
             {explanation(m)}
@@ -388,7 +399,7 @@ export default function AutoRouting() {
         {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({in_flight_budget_exhausted:t("Budget reserved", "Ngân sách tạm giữ"),credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"), payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
         <details className={muted}>
           <summary className="cursor-pointer">{t("Top candidates and exclusions", "Các ứng viên dẫn đầu và lý do loại")}</summary>
-          {d.alternatives.map(m => <p key={m.model}>{m.model} · {m.score.toFixed(3)}</p>)}
+          {d.alternatives.map(m => <p key={m.model}>{m.model} · {(m.score - (m.ranking?.points?.session || 0)).toFixed(3)}</p>)}
           {Object.entries(d.excluded).map(([label, count]) => <p key={label}>{reason(label)} · {count}</p>)}
         </details>
       </section>
@@ -580,8 +591,8 @@ export default function AutoRouting() {
               </button>
             </div>
             <div className="grid gap-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
-              <strong title={selected?.id} className="font-mono truncate">
-                {selected ? t("Used last", "Vừa sử dụng") + " · " + selected.id
+              <strong title={data.used ?? undefined} className="font-mono truncate">
+                {data.used ? t("Last successful route", "Tuyến thành công gần nhất") + " · " + data.used
                   : data.missing ? t("Waiting for routing data", "Chờ dữ liệu định tuyến")
                   : !data.rows.some(m => !m.reason) ? t("No eligible model", "Không có model phù hợp")
                   : data.runtime ? t("Available alternatives", "Các model có thể thay thế")
@@ -679,10 +690,10 @@ export default function AutoRouting() {
           <section aria-busy={loading} className={card + " overflow-hidden"}>
             <div className="flex flex-wrap items-center justify-between gap-3 p-3">
               <h2 className="font-medium">
-                {data.runtime ? t("Eligible for the latest request", "Phù hợp với yêu cầu gần nhất") : t("Simulation by task", "Mô phỏng theo tác vụ")}{" "}
+                {data.runtime ? t("Ranking for latest request", "Xếp hạng theo yêu cầu gần nhất") : t("Simulation by task", "Mô phỏng theo tác vụ")}{" "}
                 <span className={muted}>
                   {data.rows.filter((m) => !m.reason).length}/{data.rows.length}{" "}
-                  {t("eligible", "đủ điều kiện")}
+                  {t("eligible", "đủ điều kiện")} · {t("Equal scores and tie-breaks share a rank. Session continuity adds no points.", "Đồng hạng khi các tiêu chí bằng nhau. Giữ phiên không cộng điểm.")}
                 </span>
               </h2>
               {data.rows.some(m => m.reason) && (
@@ -730,12 +741,12 @@ export default function AutoRouting() {
                   </tr>
                 </thead>
                 <tbody>
-                  {rows.map((m, i) => (
+                  {rows.map((m) => (
                     <tr
                       key={m.id}
-                      className={"border-t border-border " + (selected === m ? "bg-primary/10" : "")}
+                      className="border-t border-border"
                     >
-                      <td className="pl-3">{query ? "·" : i + 1}</td>
+                      <td className="pl-3">{m.rank ?? "—"}</td>
                       <td className="p-3 break-all font-mono">
                         {m.id}
                         {statusBadge(m)}
@@ -752,15 +763,13 @@ export default function AutoRouting() {
                       <td
                         className={
                           "p-3 " +
-                          (selected === m
-                            ? "text-primary"
-                            : m.reason
+                          (m.reason
                               ? "text-text-muted"
                               : "text-emerald-500")
                         }
                       >
                         {reason(m.reason) ||
-                          (selected === m ? t("Used last", "Vừa sử dụng") : t("Eligible", "Đủ điều kiện"))}
+                          t("Eligible", "Đủ điều kiện")}
                       </td>
                     </tr>
                   ))}

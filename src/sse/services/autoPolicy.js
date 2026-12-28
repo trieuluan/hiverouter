@@ -22,7 +22,8 @@ export function rankModels(
     const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
     // Transport failures and unsupported routes affect availability only.
     if (e.mode === "router_transport_error" || e.mode === "unsupported_model") {
-      s.connectionUntil = Math.max(s.connectionUntil || 0, e.at + 60000);
+      if (e.mode === "unsupported_model") s.unsupportedUntil = Math.max(s.unsupportedUntil || 0, e.at + 60000);
+      else s.connectionUntil = Math.max(s.connectionUntil || 0, e.at + 60000);
       stats.set(e.model, s);
       continue;
     }
@@ -46,7 +47,10 @@ export function rankModels(
     }
     s.n++;
     s.w += weight;
-    s.latency += weight * e.ms;
+    if (e.ok && Number.isFinite(e.ms) && e.ms >= 0) {
+      s.timed = (s.timed || 0) + weight;
+      s.latency += weight * e.ms;
+    }
     if (!e.ok) s.errors += weight;
     if ((e.task || "general") === task && (e.verdict === "pass" || e.verdict === "fail")) {
       if (e.at > (s.judgedAt ?? -1)) {
@@ -62,17 +66,22 @@ export function rankModels(
     }
     stats.set(e.model, s);
   }
+  // A gateway outage also affects aliases on the same provider. Do not
+  // propagate account quota, tool support or quality feedback across variants.
+  const coolingBackends = new Set(pool
+    .filter(m => m.backend && stats.get(m.id)?.connectionUntil > now)
+    .map(m => m.backend));
   return pool
     .map((m, index) => {
       const cold = priors[index];
       const s = stats.get(m.id);
       const price = m.price;
       const quality = s?.judged ? (s.pass + 4 * cold.prior) / (s.judged + 4) : null;
-      const latency = ((s?.latency || 0) + 6000) / ((s?.w || 0) + 3);
+      const latency = ((s?.latency || 0) + 6000) / ((s?.timed || 0) + 3);
       const errors = (s?.errors || 0) / ((s?.w || 0) + 2);
       const missing = needs.find((k) => !m.capabilities?.[k]);
       const poor = s?.judged >= 3 && s.pass / s.judged < 0.3;
-      const cooling = poor && s.lastFailed && now - s.judgedAt < 3600000 && m.id !== sticky;
+      const cooling = poor && s.lastFailed && now - s.judgedAt < 3600000;
       const reason = m.incompatibility || (missing
         ? "Missing " + missing
         : minContext && (m.context == null ? minContext > 4096 : m.context < minContext)
@@ -85,16 +94,17 @@ export function rankModels(
                 ? "Price limit"
                 : s?.until > now
                   ? "Quota cooldown"
-                  : s?.connectionUntil > now
+                  : s?.unsupportedUntil > now || s?.connectionUntil > now || coolingBackends.has(m.backend)
                     ? "Connection cooldown"
                     : cooling ? "Quality cooldown" : null);
       const cost = price == null ? 1 : price / (price + 10);
       const points = {
-        session: sticky === m.id ? 100 : 0,
         reliability: policy === "best" ? 0 : -errors * 5,
-        speed: policy === "best" ? 0 : -(latency / (latency + 2000)) * (policy === "fast" ? 4 : 1),
-        price: -cost * (policy === "economy" ? 4 : policy === "best" ? 0 : 0.5),
-        quality: ((quality ?? cold.prior) - 0.5) * (policy === "best" ? 5 : 1),
+        // Fast gives no speed advantage to a route without a successful sample.
+        speed: policy === "best" ? 0 : policy === "fast" && !s?.timed
+          ? -4 : -(latency / (latency + 2000)) * (policy === "fast" ? 4 : 1),
+        price: policy === "fast" ? 0 : -cost * (policy === "economy" ? 4 : policy === "best" ? 0 : 0.5),
+        quality: policy === "fast" ? 0 : ((quality ?? cold.prior) - 0.5) * (policy === "best" ? 5 : 1),
       };
       const score = Object.values(points).reduce((sum, n) => sum + n, 0);
       const state = reason ? "excluded"
@@ -111,6 +121,7 @@ export function rankModels(
         ...cold,
         ...qualityTier(m, cold, s, quality, hints),
         task,
+        policy,
         pinned: sticky === m.id,
         history: (s?.judged || 0) / ((s?.judged || 0) + 4),
         points,
@@ -125,20 +136,20 @@ export function rankModels(
         errorRate: errors,
         quality,
         samples: s?.n || 0,
-        ms: s?.w ? Math.round(s.latency / s.w) : null,
+        ms: s?.timed ? Math.round(s.latency / s.timed) : null,
       };
     })
-    .sort(
-      (a, b) =>
-        Number(!!a.reason) - Number(!!b.reason) ||
-        Number(b.ranking.pinned) - Number(a.ranking.pinned) ||
-        b.ranking.priority - a.ranking.priority ||
-        b.score - a.score ||
-        (policy === "best" ? b.ranking.evidence - a.ranking.evidence ||
-          Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) ||
-          a.errorRate - b.errorRate : (a.price ?? Infinity) - (b.price ?? Infinity)) ||
-        a.id.localeCompare(b.id),
-    );
+    .sort(compareRank);
+}
+
+// Stable sort preserves catalog order when the available signals cannot distinguish models.
+export function compareRank(a, b) {
+  return Number(!!a.reason) - Number(!!b.reason) ||
+    b.ranking.priority - a.ranking.priority ||
+    b.score - a.score ||
+    (a.ranking.policy === "best" ? b.ranking.evidence - a.ranking.evidence ||
+      Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) ||
+      a.errorRate - b.errorRate : 0);
 }
 
 // A request-scoped backup keeps two roles on the same policy independent.
