@@ -1,4 +1,4 @@
-import { DEFAULT_MAX_TOKENS, DEFAULT_MIN_TOKENS } from "../../config/runtimeConfig.js";
+import { DEFAULT_MAX_TOKENS } from "../../config/runtimeConfig.js";
 
 /**
  * Adjust max_tokens based on request context
@@ -12,13 +12,7 @@ import { DEFAULT_MAX_TOKENS, DEFAULT_MIN_TOKENS } from "../../config/runtimeConf
 export function adjustMaxTokens(body, ceiling = DEFAULT_MAX_TOKENS) {
   let maxTokens = body.max_tokens || DEFAULT_MAX_TOKENS;
 
-  // Auto-increase for tool calling to prevent truncated arguments (min never above max)
-  if (body.tools && Array.isArray(body.tools) && body.tools.length > 0) {
-    if (maxTokens < DEFAULT_MIN_TOKENS) {
-      maxTokens = DEFAULT_MIN_TOKENS;
-    }
-  }
-
+  // Tool declarations alone do not authorize raising a caller's spending cap.
   // Ensure max_tokens > thinking.budget_tokens (Claude API requirement)
   // Claude API requires strictly greater, so add buffer instead of using the
   // ceiling which could equal budget_tokens when budget_tokens >= ceiling

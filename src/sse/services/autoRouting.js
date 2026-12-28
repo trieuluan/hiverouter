@@ -82,11 +82,12 @@ export async function clientId(request) {
 export async function candidates(options, access, client, unavailable = null, paused = null) {
   const db = await store();
   // Only the dashboard passes null. An empty client is the unkeyed bucket.
+  // Keep provider availability and latency independent of historic task labels.
   const events = db.all(
-    `SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts
+    `SELECT model,at,ms,status,ok,CASE WHEN ? THEN NULL ELSE verdict END AS verdict,task,mode FROM auto_attempts
      WHERE (? IS NULL OR client=?) AND (? IS NULL OR role=?)
      AND COALESCE(mode,'') NOT IN ('in_flight_budget_exhausted','router_translation_error','empty_stream','stream_interrupted') ORDER BY at DESC LIMIT 2000`,
-    [client, client, options.role ?? null, options.role ?? null],
+    [options.operational ? 1 : 0, client, client, options.role ?? null, options.role ?? null],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
   const models = await buildModelsList(["llm"], {
@@ -324,9 +325,11 @@ export async function dispatchAuto({
   const excluded = new Set();
   const background = request.headers.get("x-hiverouter-background") === "benchmark";
   const paused = new Map();
+  const operational = request.headers.get("x-hiverouter-strategy") === "operational";
   const ranked = await candidates(
     {
       policy,
+      operational,
       needs,
       role,
       task,
@@ -357,7 +360,7 @@ export async function dispatchAuto({
   const continuation = Boolean(continuity || hosted);
   const completed = continuity === "completed_tool";
   const canReduce = !continuity || completed;
-  const pick = policy !== "best" && !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
+  const pick = !operational && policy !== "best" && !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
   const ordered = pick ? [pick.model, ...ranked] : ranked;
   const attempts = [];
   const seen = new Set();

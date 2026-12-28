@@ -107,6 +107,8 @@ it("authenticates request ownership and accepts corrections exactly once", async
   const stats = await candidates({}, ["test/a"], "one");
   expect(stats[0].samples).toBe(1);
   expect(stats[0].quality).toBeLessThan(0.5);
+  const operational = await candidates({operational:true}, ["test/a"], "one");
+  expect(operational[0]).toMatchObject({samples:1,quality:null});
 });
 it("fails over an empty stream before sending any bytes", async () => {
   const chunk = 'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n';
@@ -634,4 +636,14 @@ it("never replays orphaned, hosted or incomplete results after payment denial", 
     expect(send).toHaveBeenCalledTimes(1);
     ctx.db.run("DELETE FROM auto_attempts");
   }
+});
+
+it("does not explore on operational requests", async () => {
+  const result = await dispatchAuto({
+    request: new Request("http://localhost", {headers: {"x-hiverouter-strategy":"operational"}}),
+    policy:"balanced", body:{input:"hello"}, required:[], access:null,
+    settings:{autoExplorePercent:100,autoDiscoverPercent:100},
+    send:async () => new Response("ok"),
+  });
+  expect(result.headers.get("x-hiverouter-selection")).toBe("exploit");
 });

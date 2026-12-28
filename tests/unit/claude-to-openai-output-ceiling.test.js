@@ -46,3 +46,12 @@ describe("claude→openai output ceiling", () => {
     expect(run("opencode-go", "no-such-model-xyz", 128000).max_tokens).toBe(64000);
   });
 });
+
+it("preserves the requested output cap on tool continuations", () => {
+  const result = translateRequest(FORMATS.CLAUDE, FORMATS.OPENAI, "test", {
+    messages: [{ role: "user", content: "Report status" }],
+    max_tokens: 1024,
+    tools: [{ name: "status", input_schema: { type: "object", properties: {} } }],
+  }, true, null, "test");
+  expect(result.max_tokens).toBe(1024);
+});
