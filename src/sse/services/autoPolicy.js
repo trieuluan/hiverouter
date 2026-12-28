@@ -73,7 +73,7 @@ export function rankModels(
       const missing = needs.find((k) => !m.capabilities?.[k]);
       const poor = s?.judged >= 3 && s.pass / s.judged < 0.3;
       const cooling = poor && s.lastFailed && now - s.judgedAt < 3600000 && m.id !== sticky;
-      const reason = missing
+      const reason = m.incompatibility || (missing
         ? "Missing " + missing
         : minContext && (m.context == null ? minContext > 4096 : m.context < minContext)
           ? "Context limit"
@@ -87,7 +87,7 @@ export function rankModels(
                   ? "Quota cooldown"
                   : s?.connectionUntil > now
                     ? "Connection cooldown"
-                    : cooling ? "Quality cooldown" : null;
+                    : cooling ? "Quality cooldown" : null);
       const cost = price == null ? 1 : price / (price + 10);
       const points = {
         session: sticky === m.id ? 100 : 0,

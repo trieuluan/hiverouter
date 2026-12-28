@@ -1,5 +1,5 @@
 import { continuityReason, hasHostedTools } from "../services/continuity.js";
-import { budgetReset, isExhausted } from "open-sse/services/creditRecovery.js";
+import { budgetReset, isExhausted, rejectedFeature } from "open-sse/services/creditRecovery.js";
 import { budgetUntil, pauseProvider, quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
 import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -157,7 +157,7 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      const onEmpty = async (excluded, decision, continuation) => {
+      const onEmpty = async (excluded, decision, continuation, eligible) => {
         const members = await getComboModels(fallback);
         const blocked = !members?.length ? "missing_or_empty"
           : (await enforceKeyAccess(keyAccess, fallback)) ? "access_denied"
@@ -166,7 +166,7 @@ export async function handleChat(request, clientRawRequest = null) {
           decision("skip_combo", { blocked });
           return null;
         }
-        const response = await handleChatCombo({ ...structuredClone(body), model: fallback }, fallback, members, { ...context, excluded, continuation });
+        const response = await handleChatCombo({ ...structuredClone(body), model: fallback }, fallback, members, { ...context, excluded, continuation, eligible });
         if (!response) return null;
         const headers = new Headers(response.headers);
         headers.set("x-hiverouter-fallback", fallback);
@@ -226,7 +226,7 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
       const { provider, model } = resolved[i];
       if (!provider) return true; // nested combo
       const key = provider + "/" + model;
-      if (budgetUntil(provider) || seen.has(key)) return false;
+      if ((context.eligible && !context.eligible.has(key)) || budgetUntil(provider) || seen.has(key)) return false;
       seen.add(key);
       return true;
     });
@@ -333,7 +333,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
   }
 
   const { provider, model } = modelInfo;
-  if ((context.excluded && budgetUntil(provider)) || context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
+  if ((context.eligible && !context.eligible.has(provider + "/" + model)) || (context.excluded && budgetUntil(provider)) || context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
     return errorResponse(503, "Route unavailable");
   }
 
@@ -420,6 +420,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       // Auto owns retries. Never multiply its attempts at the transport layer.
+      preserveAutoRoles: Boolean(resolved || context.excluded),
       autoAttempt: Boolean(resolved || context.excluded || context.continuation),
       getCreditPricing: context.excluded || context.creditRecovery
         ? () => getPricingForModel(provider, model) : null,
@@ -488,7 +489,7 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         .catch(() => log.warn("AUTO", "Could not save quota exclusion"));
       return result.response;
     }
-    if (context.continuation || result.response?.headers?.get("x-should-retry") === "false" ||
+    if (rejectedFeature(result.response) || context.continuation || result.response?.headers?.get("x-should-retry") === "false" ||
         ((resolved || context.excluded) && [402, 502, 503, 504].includes(result.status))) {
       return result.response;
     }

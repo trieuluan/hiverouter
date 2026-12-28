@@ -21,7 +21,7 @@ vi.mock("@/app/api/v1/models/route.js", () => ({
     { id: "test/a", capabilities: { tools: ctx.tools } },
     { id: "test/b", capabilities: { tools: ctx.tools, vision: ctx.vision }, context_length: ctx.window },
     ...(ctx.more ? [{ id: "test/c" }] : []),
-    { id: ctx.more ? "vendor/c" : "other/c" },
+    { id: ctx.more ? "vendor/c" : "other/c", capabilities: { tools: ctx.tools } },
     { id: "ollama-local/demo:CLOUD" },
     { id: "combo/foo", owned_by: "combo" },
   ],
@@ -41,7 +41,8 @@ import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
   ctx.accounts = null;
   ctx.vision = ctx.window = undefined;
-  ctx.local = ctx.more = ctx.tools = false;
+  ctx.local = ctx.more = false;
+  ctx.tools = true;
   const sql = new DatabaseSync(":memory:");
   ctx.db = Object.fromEntries(
     ["run", "get", "all"].map((op) => [op, (text, values = []) => sql.prepare(text)[op](...values)]),
@@ -62,6 +63,7 @@ function run(send, access = null, body = {}, sessionId) {
 it("rejects all disallowed candidates before dispatch", async () => {
   const send = vi.fn();
   expect((await run(send, [])).status).toBe(422);
+  ctx.tools = false;
   expect((await run(send, null, { tools: [{}] })).status).toBe(422);
   expect(send).not.toHaveBeenCalled();
 });
@@ -797,5 +799,55 @@ it("never retries even a fresh request with partial output in a rate error", asy
   const send = vi.fn().mockResolvedValue(await throttle({error:{type:"rate_limit_error"},output:[{}]}));
   const response = await route(send,{input:"hello"});
   expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("intersects provider scope with key access and applies it to backup candidates", async () => {
+  ctx.more = true;
+  const settings = { autoScope: [{ provider: "test", models: ["b"] }] };
+  const backup = vi.fn(async (excluded, decision, continuation, eligible) => {
+    expect([...eligible]).toEqual(["test/b"]);
+    expect(excluded.has("test/b")).toBe(true);
+    return null;
+  });
+  const send = vi.fn(async () => new Response(null, { status: 503 }));
+  await route(send, {}, backup, { settings });
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/b"]);
+  expect(backup).toHaveBeenCalledTimes(1);
+  expect(await candidates({ scope: settings.autoScope }, ["test/a"], "one")).toEqual([]);
+  const provider = await candidates({ scope: [{ provider: "vendor", models: null }] }, null, "one");
+  expect(provider.map(m => m.id)).toEqual(["vendor/c"]);
+});
+
+it("requires tool support even if the latest request omits declarations", async () => {
+  ctx.tools = false;
+  const send = vi.fn();
+  expect((await route(send, completedTool)).status).toBe(422);
+  expect(send).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["role 'system' is not supported on this model", {role:"system",content:"retain this"}],
+  ["output_config.effort requires a model that supports per-turn effort; this model does not", {role:"user",content:"hi",output_config:{effort:"high"}}],
+])("recovers a confirmed capability refusal and remembers only its feature: %s", async (message, item) => {
+  const body = { messages: [item, ...completedTool.messages] };
+  const before = structuredClone(body);
+  const response = Response.json({type:"error",error:{type:"invalid_request_error",message}}, {status:400});
+  await executeWithCredit(async () => ({ response }), { body });
+  const send = vi.fn().mockResolvedValueOnce(response).mockResolvedValue(new Response("OK"));
+  expect((await route(send, body)).status).toBe(200);
+  expect(send.mock.calls.map(([m]) => m.id)).toEqual(["test/a","test/b"]);
+  expect(body).toEqual(before);
+  const next = vi.fn(async () => new Response("OK"));
+  await route(next, body);
+  expect(next.mock.calls[0][0].id).toBe("test/b");
+  expect((await candidates({}, null, "one")).some(m => m.id === "test/a" && !m.reason)).toBe(true);
+});
+
+it.each([{usage:{output_tokens:1}}, {choices:[]}, {type:"other"}])("never retries a mixed 400 envelope %j", async fields => {
+  const response = Response.json({error:{type:"invalid_request_error",message:"role 'developer' is not supported on this model"}, ...fields}, {status:400});
+  await executeWithCredit(async () => ({ response }), { body: completedTool });
+  const send = vi.fn(async () => response);
+  expect((await route(send, completedTool)).status).toBe(400);
   expect(send).toHaveBeenCalledTimes(1);
 });

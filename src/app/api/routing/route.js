@@ -20,6 +20,12 @@ export async function GET(request) {
   const filter = params.get("client");
   if ((!caller && extractClientApiKey(request)) || (caller && filter !== null && filter !== caller))
     return new Response(null, { status: 403 });
+  if (!caller && params.has("catalog")) {
+    const catalog = [];
+    const available = await candidates({ policy, catalog, maxPrice: settings.autoMaxPrice }, null, null);
+    const ready = new Set(available.filter(m => !m.reason).map(m => m.id));
+    return Response.json({ catalog: catalog.map(({ id, ...item }) => ({ ...item, available: ready.has(id) })) });
+  }
   const keys = caller ? [] : await getApiKeys();
   const client = caller || filter;
   const selected = keys.find(k => k.id === client);
@@ -42,7 +48,7 @@ export async function GET(request) {
   const missing = runtime && (!constraints || !settings.autoRouting || unavailable || access?.denied);
   const ranked = missing || unavailable ? [] : await candidates({
     ...constraints, policy, task: runtime ? detail.task : task,
-    role: runtime ? saved.role : role, maxPrice: settings.autoMaxPrice,
+    role: runtime ? saved.role : role, scope: settings.autoScope, maxPrice: settings.autoMaxPrice,
   }, access, scope);
   const attempts = detail?.attempts ?? [];
   const last = detail?.backup ?? attempts.at(-1);
@@ -77,6 +83,7 @@ export async function GET(request) {
     })),
     ...explorationOptions(settings),
     keyed: !!client,
+    ...(!caller && { autoScope: settings.autoScope ?? null }),
     autoRouting: settings.autoRouting === true,
     autoLearning: settings.autoLearning !== false,
     autoFeedback: settings.autoFeedback === true,

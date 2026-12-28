@@ -1,4 +1,5 @@
 "use client";
+import AutoScope from "./AutoScope";
 import { useState, useEffect, useLayoutEffect, useRef } from "react";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
@@ -132,13 +133,14 @@ export default function AutoRouting() {
         body: JSON.stringify({ [key]: value }),
       });
       if (!r.ok) throw Error();
-      if (deck && (key === "autoRouting" || key === "autoMaxPrice")) {
+      if (deck && (key === "autoScope" || key === "autoRouting" || key === "autoMaxPrice")) {
         window.parent.postMessage({ type: "hiverouter:changed" }, deck.origin);
       }
-      if (key === "autoMaxPrice" || key === "autoRouting" || key === "autoLearning") {
+      if (key === "autoScope" || key === "autoMaxPrice" || key === "autoRouting" || key === "autoLearning") {
         setLimit(null);
         refresh();
       }
+      return true;
     } catch {
       setData((current) => ({ ...current, [key]: previous }));
       setError("save");
@@ -201,6 +203,12 @@ export default function AutoRouting() {
           "Duplicate route": "Trùng tuyến",
           "Context limit": "Vượt giới hạn ngữ cảnh",
           "Missing vision": "Không hỗ trợ ảnh",
+          "Missing systemRole": "Không hỗ trợ vai trò system",
+          "Missing developerRole": "Không hỗ trợ vai trò developer",
+          "Missing system": "Không hỗ trợ chỉ thị hệ thống",
+          "Missing effort": "Không hỗ trợ effort",
+          "Missing turnEffort": "Không hỗ trợ effort theo lượt",
+          "Missing thinking": "Không hỗ trợ chế độ suy luận",
           "Missing tools": "Không hỗ trợ công cụ",
         }[value] || value
       : value;
@@ -482,6 +490,8 @@ export default function AutoRouting() {
               </button>
             )}
           </div>
+          <AutoScope t={t} card={card} scope={data.autoScope} disabled={busy || loading}
+            onSave={value => save("autoScope", value)} />
           <div className="flex flex-wrap gap-2 items-center justify-between">
             <div
               role="group"
@@ -590,8 +600,8 @@ export default function AutoRouting() {
               <StableText active={allowsComboFallback(data.policy, data.autoMaxPrice) ? 0 : 1}>
                 {[
                   t(
-                    "An assigned combo can take over if no model qualifies or safe retries fail.",
-                    "Có thể dùng combo dự phòng khi không có model phù hợp hoặc đã thử lại an toàn mà vẫn lỗi.",
+                    "A backup combo can only use eligible models in your Auto selection.",
+                    "Combo dự phòng chỉ dùng model đủ điều kiện trong phạm vi Auto đã chọn.",
                   ),
                   t(
                     "The policy or price cap blocks combo fallback.",

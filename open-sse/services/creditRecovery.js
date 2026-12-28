@@ -6,6 +6,23 @@ const limits = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 
 // Do not trust a downstream status code alone. Only mark an explicit
 // pre-generation refusal, and never forward this marker over HTTP.
+const incompatibilities = new WeakMap();
+export const rejectedFeature = response => incompatibilities.get(response);
+
+function featureDenial(error) {
+  const detail = error?.error;
+  if ((error?.type != null && error.type !== "error") || detail?.type !== "invalid_request_error" ||
+      typeof detail.message !== "string") return;
+  const message = detail.message.trim();
+  const role = /^role ['"](system|developer)['"] is not supported (?:on|by) this model[.]?$/i.exec(message);
+  if (role) return role[1].toLowerCase() + "Role";
+  if (/^output_config[.]effort requires a model that supports per-turn effort; this model does not[.]?$/i.test(message)) return "turnEffort";
+  if (detail.code === "unsupported_parameter") return new Map([
+    ["output_config.effort","effort"], ["reasoning_effort","effort"], ["thinking","thinking"],
+    ["tools","tools"], ["system","system"],
+  ]).get(detail.param);
+}
+
 const refused = new WeakSet();
 const partial = new WeakSet();
 export const hasPartialGeneration = response => partial.has(response);
@@ -59,6 +76,7 @@ const generationFields = [
 
 export const isPreflight = (response) => refused.has(response);
 export function propagatePreflight(upstream, response) {
+  if (incompatibilities.has(upstream)) incompatibilities.set(response, incompatibilities.get(upstream));
   if (partial.has(upstream)) {
     partial.add(response);
     response.headers.set("x-should-retry", "false");
@@ -83,7 +101,7 @@ function preflightLimit(error, current) {
 
 export async function inspectCreditDenial(response, body) {
   if (
-    ![402, 429].includes(response.status) ||
+    ![400, 402, 429].includes(response.status) ||
     response.headers.get("content-type")?.toLowerCase().includes("text/event-stream")
   )
     return null;
@@ -96,6 +114,14 @@ export async function inspectCreditDenial(response, body) {
   if ([error, detail, detail?.metadata, detail?.details].some(part =>
     generationFields.some(k => part?.[k] != null))) {
     partial.add(response);
+    return null;
+  }
+  if (response.status === 400) {
+    const feature = featureDenial(error);
+    if (feature && response.headers.get("x-should-retry") !== "false") {
+      refused.add(response);
+      incompatibilities.set(response, feature);
+    }
     return null;
   }
   if (detail?.metadata?.reason === "in_flight_budget_exhausted") {

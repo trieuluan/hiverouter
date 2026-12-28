@@ -1,3 +1,4 @@
+import { validScope } from "@/sse/services/autoScope.js";
 import { NextResponse } from "next/server";
 import { getSettings, updateSettings } from "@/lib/localDb";
 import { applyOutboundProxyEnv } from "@/lib/network/outboundProxy";
@@ -62,6 +63,8 @@ function validatePromptConfig(config) {
 export async function PATCH(request) {
   try {
     const body = await request.json();
+    if (Object.hasOwn(body, "autoScope") && !validScope(body.autoScope))
+      return NextResponse.json({ error: "Invalid Auto model selection" }, { status: 400 });
     if ((body.autoExploration !== undefined && typeof body.autoExploration !== "boolean") ||
         ["autoExplorePercent", "autoDiscoverPercent"].some((key) => body[key] !== undefined &&
           (!Number.isInteger(body[key]) || body[key] < 0 || body[key] > 100))) {

@@ -5,6 +5,20 @@ catalog, then select **Enable Auto**. Auto starts off. An explicit provider
 model and an existing combo continue to work without enabling it. Existing
 combo names and model aliases take precedence over Auto.
 
+Under **Auto model pool → Edit selection**, choose all eligible models (the
+default for existing installations) or a custom selection. Checking a provider
+includes future models. Checking individual models creates a fixed list.
+Save the selection to apply it to subsequent requests across Auto policies,
+including HiveDeck and Auto backup combos. Direct model and combo calls are
+unchanged. A session keeps its choice while eligible and its pin is active.
+
+The dashboard availability filter is a general preview. Each request checks
+key permissions, model locks, budget, context, media, tool history, and known
+limitations on roles, effort and thinking. Unknown role and effort support can
+still result in an upstream refusal. A structured unsupported-feature denial
+before generation is remembered in memory for 30 minutes for that endpoint
+and feature. No prompt or tool payload is retained by this cache.
+
 Use `auto/balanced` for a first chat request. Restricted keys must allow both
 the policy ID and the resolved model. The dashboard previews a simple text
 request under the dashboard's own identity. The result can change with the
@@ -26,8 +40,7 @@ output on HTTP 429, 502, 503, 504 or a connection failure. A recorded
 transport failure puts that model on cooldown for 60 seconds for the same
 client. A pending tool invocation or a provider-managed continuation uses
 one candidate. A completed client tool result may be forwarded again only
-after an explicit pre-generation budget rejection or structured HTTP 402/429
-credit denial. For credit denials a retry veto prevents another request to the
+after a verified pre-generation budget, rate, credit or feature refusal. For credit denials a retry veto prevents another request to the
 same target. Auto can still switch targets. Pending parallel calls and
 provider-managed state never use this exception. An ordinary 429 is not proof
 of a pre-generation rejection.
@@ -41,8 +54,7 @@ Consumers can read the reason code in `x-hiverouter-fallback-reason`.
 
 The
 router can reduce the output once per attempted model, respecting minimums,
-reasoning budgets, cancellation and provider retry controls. If no model
-is eligible at dispatch, a completed result can go straight to a backup. A new user message after previous tool turns can switch
+reasoning budgets, cancellation and provider retry controls. A backup must also pass the Auto eligibility checks. A new user message after previous tool turns can switch
 models. Once text or a tool call starts streaming, Auto never retries. Session preferences expire after 30 minutes in memory.
 
 ## Independent learning
@@ -99,12 +111,12 @@ Mixed or unattributable executions are skipped. No prompts, code, logs or task d
 ## Optional backup combo
 
 Use `auto/balanced~coder` to request Auto first and the existing `coder` combo
-if no model qualifies or all safe attempts fail transiently. The part after `~` is a
+if safe attempts fail and eligible untried members remain. The part after `~` is a
 combo name of 1–64 ASCII letters, digits, underscores or hyphens. The router
 resolves the current combo members and applies its configured strategy.
 The response header `x-hiverouter-fallback` names the combo when used.
 Both the policy and combo must be authorized. A missing or unauthorized
-backup preserves the last upstream error, or HTTP 503 for an empty pool.
+backup preserves the last upstream error, or HTTP 422 for an empty pool.
 The combo skips endpoints already tried by Auto on this request.
 
 Check `combo_fallback` on each Auto entry from `/v1/models`. A price cap,

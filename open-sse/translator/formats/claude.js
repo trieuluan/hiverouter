@@ -274,8 +274,8 @@ export function shouldUseMidConversationSystem(body, model = "") {
   return hasSystem && hasTools && hasUserBefore && MID_CONVERSATION_SYSTEM_MODEL.test(String(model));
 }
 
-export function normalizeClaudePassthrough(body, model = "", provider = null, binding = null) {
-  const keepSystemRole = provider === "claude" && shouldUseMidConversationSystem(body, model);
+export function normalizeClaudePassthrough(body, model = "", provider = null, binding = null, preserveAutoRoles = false) {
+  const keepSystemRole = preserveAutoRoles || (provider === "claude" && shouldUseMidConversationSystem(body, model));
   if (!body || typeof body !== "object") return body;
 
   // 1. Downgrade adaptive thinking for models that don't support it

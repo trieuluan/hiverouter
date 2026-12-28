@@ -173,6 +173,9 @@ function convertClaudeMessage(msg, opts = {}) {
   }
   // Mid-conversation system message -> user (per Anthropic placement rules)
   if (msg.role === ROLE.SYSTEM) {
+    // During Auto failover retain instruction authority and order. A model
+    // which rejects this role must decline before generation instead.
+    if (opts.preserveAutoRoles) return { role: ROLE.SYSTEM, content: msg.content };
     const text = systemReminderText(msg.content);
     return text ? { role: ROLE.USER, content: text } : null;
   }

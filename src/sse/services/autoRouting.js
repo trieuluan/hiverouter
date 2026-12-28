@@ -1,9 +1,10 @@
+import { inScope, requestFeatures, incompatible, rememberDenial } from "./autoScope.js";
 import { continuityReason, hasHostedTools } from "./continuity.js";
 import { contextBudget } from "./autoContext.js";
 import { familyHints } from "./qualityTiers.js";
 import { capacity } from "./backgroundQuota.js";
 import { budgetUntil, pauseProvider, quotaBlocked } from "./autoQuota.js";
-import { budgetReset, hasPartialGeneration, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
+import { rejectedFeature, budgetReset, hasPartialGeneration, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask, taskInput } from "./coldRanking.js";
@@ -87,7 +88,7 @@ export async function candidates(options, access, client, unavailable = null, pa
   const events = db.all(
     `SELECT model,at,ms,status,ok,CASE WHEN ? THEN NULL ELSE verdict END AS verdict,task,mode FROM auto_attempts
      WHERE (? IS NULL OR client=?) AND (? IS NULL OR role=?)
-     AND COALESCE(mode,'') NOT IN ('in_flight_budget_exhausted','router_translation_error','empty_stream','stream_interrupted') ORDER BY at DESC LIMIT 2000`,
+     AND COALESCE(mode,'') NOT IN ('feature_denied','in_flight_budget_exhausted','router_translation_error','empty_stream','stream_interrupted') ORDER BY at DESC LIMIT 2000`,
     [options.operational ? 1 : 0, client, client, options.role ?? null, options.role ?? null],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
@@ -106,6 +107,15 @@ export async function candidates(options, access, client, unavailable = null, pa
     const accounts = connections.filter((c) => c.provider === provider);
     if (!accounts.length || !model || model !== m.id.slice(m.id.indexOf("/") + 1)) continue;
     if (await enforceKeyAccessResolved(access, m.id, provider, model)) continue;
+    options.catalog?.push({ provider, model, id: m.id });
+    if (!inScope(options.scope, provider, model)) continue;
+    const key = provider + "/" + model;
+    const missing = incompatible(key, m.capabilities, options.features);
+    if (missing) {
+      unavailable?.add(key);
+      pool.push({ id: m.id, provider, model, incompatibility: "Missing " + missing });
+      continue;
+    }
     const until = budgetUntil(provider);
     if (until) {
       paused?.set(provider, until);
@@ -222,9 +232,10 @@ export async function dispatchAuto({
   const saved = pins.get(pinKey);
   const continuity = continuityReason(body);
   if (saved?.expires <= Date.now()) pins.delete(pinKey);
-  const pin = (policy === "best" || (policy === "balanced" && task !== "general")) && !continuity ? null : pins.get(pinKey);
+  const pin = pins.get(pinKey);
   const needs = [...required];
-  if (body.tools?.length) needs.push("tools");
+  const features = requestFeatures(body);
+  if (features.includes("tools") && !needs.includes("tools")) needs.push("tools");
   const { budget, images } = contextBudget(body);
   if (images && !needs.includes("vision")) needs.push("vision");
   const excluded = new Set();
@@ -232,10 +243,10 @@ export async function dispatchAuto({
   const paused = new Map();
   const operational = request.headers.get("x-hiverouter-strategy") === "operational";
   // Retain only routing constraints, never the input, tool definitions or session ID.
-  const constraints = { operational, needs, background, sticky: pin?.id ?? null,
+  const constraints = { features, operational, needs, background, sticky: pin?.id ?? null,
     minContext: contextMarker ? Math.max(1000000, budget) : budget };
   const ranked = await candidates(
-    { ...constraints, policy, role, task, maxPrice: settings.autoMaxPrice },
+    { ...constraints, scope: settings.autoScope, policy, role, task, maxPrice: settings.autoMaxPrice },
     access,
     client,
     excluded,
@@ -247,7 +258,9 @@ export async function dispatchAuto({
     const pinned = code === "pinned_model_unavailable";
     const message = pinned
       ? "pinned_model_unavailable: cannot safely transfer unfinished tools or provider state"
-      : "no_eligible_model: no compatible Auto model";
+      : settings.autoScope != null
+        ? "no_eligible_model: no compatible model in your Auto selection. Check provider availability, context and tool support."
+        : "no_eligible_model: no compatible Auto model";
     return Response.json({ error: { code, message } }, {
       status: pinned ? 409 : 422, headers: { "x-should-retry": "false" },
     });
@@ -314,7 +327,7 @@ export async function dispatchAuto({
       return null;
     }
     decision("try_combo", { reason, excluded: excluded.size });
-    const response = await onEmpty(excluded, decision, continuation);
+    const response = await onEmpty(excluded, decision, continuation, seen);
     detail.backup = { reason, status: response?.status, model: response?.headers.get("x-9router-model") };
     saveDecision();
     decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
@@ -393,7 +406,9 @@ export async function dispatchAuto({
     }
     const exhausted = isExhausted(response);
     const payment = temporary || status === 402 || exhausted;
-    const unsupported = await unsupportedModel(response);
+    const feature = rejectedFeature(response);
+    rememberDenial(m.provider + "/" + m.model, feature, features);
+    const unsupported = Boolean(feature) || await unsupportedModel(response);
     const reason = streamIssue ?? (temporary ? "in_flight_budget_exhausted" : unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
       : status === 429 ? "rate_limit" : "unavailable");
     const retry = temporary || unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
@@ -424,7 +439,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          streamIssue ?? (unsupported ? "unsupported_model" : transportErrors.has(response) ? "router_transport_error" : temporary ? reason : exhausted ? "credits_exhausted" : mode),
+          streamIssue ?? (feature ? "feature_denied" : unsupported ? "unsupported_model" : transportErrors.has(response) ? "router_transport_error" : temporary ? reason : exhausted ? "credits_exhausted" : mode),
           role,
         ]);
         db.run(

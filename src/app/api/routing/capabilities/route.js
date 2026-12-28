@@ -24,7 +24,7 @@ async function background(request, settings) {
   const rows =
     settings.autoRouting === true
       ? await candidates(
-          { policy, task: "coding", maxPrice: settings.autoMaxPrice },
+          { policy, task: "coding", scope: settings.autoScope, maxPrice: settings.autoMaxPrice },
           access,
           client,
         )
