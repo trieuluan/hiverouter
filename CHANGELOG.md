@@ -1,3 +1,10 @@
+# v0.6.21 (2026-12-28)
+
+- Recover missing text from final Responses events and validate tool calls before forwarding them. Conflicting calls stop without replay.
+- Auto distinguishes interrupted, empty and inconsistent streams and excludes these failures from model scoring.
+- Best prioritizes quality tiers. Balanced favors standard and high tiers for specialist tasks. The dashboard distinguishes verified results, benchmarks and family estimates.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.21` and restart HiveRouter.
+
 # v0.6.20 (2026-12-28)
 
 - Auto temporarily skips providers whose budget is reserved by active requests. It honors Retry-After and keeps temporary refusals out of model quality scores.
