@@ -1,3 +1,9 @@
+# v0.6.17 (2026-12-28)
+
+- Auto Routing combines recent calls across API keys by default. Filter by key and role to inspect Captain, Crew or unlabelled traffic.
+- Auto learns separately for each key and role. Verified quality follows the original task, and a completed Captain turn alone does not count as a pass.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.17` and restart HiveRouter.
+
 # v0.6.16 (2026-12-28)
 
 - Auto switches models after a confirmed credit denial, including HTTP 429. Completed tool results can be reused while pending parallel calls and provider-managed continuations stay protected.
