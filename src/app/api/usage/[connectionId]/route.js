@@ -8,6 +8,7 @@ import { getExecutor } from "open-sse/executors/index.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
 import { USAGE_APIKEY_PROVIDERS } from "@/shared/constants/providers";
 import { isLeaseConnection } from "open-sse/services/minimaxCodeLease.js";
+import { recoveredQuota } from "@/sse/services/autoQuota.js";
 import { releaseRateLimitFromUsage } from "@/sse/services/auth.js";
 
 // Detect auth-expired messages returned by usage providers instead of throwing
@@ -200,6 +201,14 @@ export async function GET(request, { params }) {
         usage = await getUsageForProvider(connection, proxyOptions, readOptions);
       } catch (retryError) {
         console.warn(`[Usage] ${connection.provider}: force refresh failed: ${retryError.message}`);
+      }
+    }
+
+    const recovered = recoveredQuota(connection, usage);
+    if (Object.keys(recovered).length) {
+      const current = await getProviderConnectionById(connection.id);
+      if (current && current.updatedAt === connection.updatedAt) {
+        await updateProviderConnection(connection.id, recovered);
       }
     }
 

@@ -7,8 +7,24 @@ const limits = ["max_tokens", "max_output_tokens", "max_completion_tokens"];
 // Do not trust a downstream status code alone. Only mark an explicit
 // pre-generation budget rejection, and never forward this marker over HTTP.
 const refused = new WeakSet();
+const exhausted = new WeakSet();
+export const isExhausted = (response) => exhausted.has(response);
+
+// Only a structured upstream denial proves that generation never started.
+// Do not infer this from a 429, arbitrary error text or a client header.
+function quotaDenied(error) {
+  const detail = error?.error ?? error;
+  if (!detail || typeof detail !== "object" || error?.choices || error?.output || error?.usage) return false;
+  return [detail, detail.details, detail.metadata].some(part =>
+    [part?.code, part?.error_code, part?.disabled_reason, part?.type].some(value =>
+      typeof value === "string" &&
+      /^(?:credits_required|out_of_credits|insufficient_credits|credits_exhausted|insufficient_quota|quota_exhausted|billing_hard_limit_reached)$/i.test(value)
+    )
+  );
+}
 export const isPreflight = (response) => refused.has(response);
 export function propagatePreflight(upstream, response) {
+  if (exhausted.has(upstream)) exhausted.add(response);
   if (refused.has(upstream)) refused.add(response);
 }
 
@@ -25,10 +41,9 @@ function preflightLimit(error, current) {
   return Number.isSafeInteger(available) && available >= 0 && available < current ? available : null;
 }
 
-async function inspect(response, body) {
+export async function inspectCreditDenial(response, body) {
   if (
-    response.status !== 402 ||
-    response.headers.get("x-should-retry") === "false" ||
+    ![402, 429].includes(response.status) ||
     response.headers.get("content-type")?.includes("text/event-stream")
   )
     return null;
@@ -36,6 +51,12 @@ async function inspect(response, body) {
     .clone()
     .json()
     .catch(() => null);
+  if (quotaDenied(error)) {
+    exhausted.add(response);
+    refused.add(response);
+    return null;
+  }
+  if (response.status !== 402 || response.headers.get("x-should-retry") === "false") return null;
   const fields = limits.filter((key) => body[key] != null);
   if (fields.length !== 1 || preflightLimit(error, body[fields[0]]) === null) return null;
   refused.add(response);
@@ -71,7 +92,7 @@ export async function executeWithCredit(execute, args, getPrices) {
   const result = await execute(args);
   const { response } = result;
   if (args.signal?.aborted) return result;
-  const error = await inspect(response, args.body);
+  const error = await inspectCreditDenial(response, args.body);
   if (!error) return result;
   const prices = await Promise.resolve()
     .then(() => getPrices?.())
@@ -92,6 +113,6 @@ export async function executeWithCredit(execute, args, getPrices) {
     }),
   );
   const retry = await execute({ ...args, body });
-  await inspect(retry.response, body);
+  await inspectCreditDenial(retry.response, body);
   return retry;
 }

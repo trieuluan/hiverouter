@@ -47,3 +47,15 @@ it("does not retry after cancellation during the price lookup", async () => {
   await executeWithCredit(execute, { ...args, signal: controller.signal }, () => controller.abort());
   expect(execute).toHaveBeenCalledTimes(1);
 });
+
+it.each([
+  { error: { message: "credits_required" } },
+  { error: { code: "credits_required" }, usage: { output_tokens: 1 } },
+  { error: { code: "out_of_credits" }, choices: [{message:{content:"partial"}}] },
+])("does not trust text or mixed output as proof of a credit refusal", async payload => {
+  const { isExhausted, isPreflight } = await import("../../open-sse/services/creditRecovery.js");
+  const response = Response.json(payload, { status: 429 });
+  await executeWithCredit(async () => ({ response }), args);
+  expect(isExhausted(response)).toBe(false);
+  expect(isPreflight(response)).toBe(false);
+});

@@ -1,3 +1,5 @@
+import { isExhausted } from "open-sse/services/creditRecovery.js";
+import { quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
 import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
 import "open-sse/index.js";
@@ -11,7 +13,7 @@ import {
 } from "../services/auth.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
 import { meterResponse, isMeterRequest } from "open-sse/utils/meterHeaders.js";
-import { getPricingForModel, getSettings, getProviderConnections } from "@/lib/localDb";
+import { getPricingForModel, getSettings, getProviderConnections, updateProviderConnection } from "@/lib/localDb";
 import { codexCatalog, codexClientVersion } from "@/lib/codexCatalog";
 import { getCombos } from "@/lib/db/index.js";
 import { getModelInfo, getComboModels } from "../services/model.js";
@@ -335,6 +337,12 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       .map(c => codexCatalog(c)));
   }
   const excludeConnectionIds = new Set();
+  if (resolved || context.excluded) {
+    const accounts = await getProviderConnections({ provider, isActive: true });
+    for (const account of accounts) {
+      if (quotaBlocked(account, model)) excludeConnectionIds.add(account.id);
+    }
+  }
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
@@ -436,6 +444,9 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         });
       },
       onRequestSuccess: async () => {
+        if (credentials._connection?.[quotaKey(model)]) {
+          await updateProviderConnection(credentials.connectionId, { [quotaKey(model)]: null });
+        }
         await clearAccountError(credentials.connectionId, credentials, model);
         // "Consecutive" strikes: a success clears the breaker for this pair.
         clearAntigravityStrikes(credentials.connectionId, model);
@@ -447,6 +458,12 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
         provider, model, (...args) => getPricingForModel(...args), meterId);
     }
 
+    if (isExhausted(result.response)) {
+      // Avoid a same-account retry even if the ordinary 429 handler rotates accounts.
+      await updateProviderConnection(credentials.connectionId, { [quotaKey(model)]: quotaReset(result) })
+        .catch(() => log.warn("AUTO", "Could not save quota exclusion"));
+      return result.response;
+    }
     if (context.continuation || ((resolved || context.excluded) && [402, 502, 503, 504].includes(result.status))) {
       return result.response;
     }

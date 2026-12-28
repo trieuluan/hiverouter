@@ -8,7 +8,7 @@ vi.mock("@/lib/db/repos/apiKeysRepo.js", () => ({
 }));
 vi.mock("@/lib/localDb", () => ({
   getSettings: async () => ({ autoRouting: true, autoFeedback: true }),
-  getProviderConnections: async () => [
+  getProviderConnections: async () => ctx.accounts ?? [
     { provider: "test" },
     ...(ctx.more ? [{ provider: "vendor" }] : []),
     ...(ctx.local ? [{ provider: "ollama-local" }] : []),
@@ -35,6 +35,7 @@ vi.mock("../../src/sse/services/model.js", () => ({
 import { dispatchAuto, candidates, store } from "../../src/sse/services/autoRouting.js";
 import { POST } from "../../src/app/api/routing/feedback/v1/route.js";
 beforeEach(() => {
+  ctx.accounts = null;
   ctx.local = ctx.more = ctx.tools = false;
   const sql = new DatabaseSync(":memory:");
   ctx.db = Object.fromEntries(
@@ -394,4 +395,62 @@ it("does not resubmit a pending call nested inside a tool envelope",async()=>{
   await route(send, body);
   expect(send).toHaveBeenCalledTimes(1);
   expect(send.mock.calls[0].slice(1)).toEqual([true,false]);
+});
+
+async function quotaDenial(status = 429, code = "credits_required") {
+  const response = Response.json({ error: { type: "rate_limit_error", details: { error_code: code } } },
+    { status, headers: { "x-should-retry": "false" } });
+  const execute = vi.fn(async () => ({ response }));
+  const result = await executeWithCredit(execute, { body: {} });
+  expect(execute).toHaveBeenCalledTimes(1);
+  return result.response;
+}
+
+it.each([402, 429])("switches on verified %i quota denial without retrying the command", async status => {
+  const body = { messages: [
+    { role: "assistant", content: [{ type: "tool_use", id: "command" }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "command", content: "private" }] }
+  ] };
+  const send = vi.fn().mockResolvedValueOnce(await quotaDenial(status)).mockResolvedValueOnce(new Response("ok"));
+  const result = await route(send, body);
+  expect(result.status).toBe(200);
+  expect(result.headers.get("x-hiverouter-fallback-reason")).toBe("credits_exhausted");
+  expect(new Set(send.mock.calls.map(([m]) => m.id)).size).toBe(2);
+  const detail = ctx.db.get("SELECT detail FROM auto_decisions").detail;
+  expect(JSON.parse(detail).attempts[0].reason).toBe("credits_exhausted");
+  expect(detail).not.toContain("private");
+  expect((await candidates({}, null, "one")).find(m=>m.id==="test/a").samples).toBe(0);
+});
+
+it.each([
+  { previous_response_id: "state" },
+  { messages: [{ role: "assistant", tool_calls: [{ id: "one" }, { id:"two" }] },
+    { role: "tool", tool_call_id: "one", content: "finished" }] },
+  { messages: [{ role: "assistant", content: [{type:"tool_use",id:"one"}, {type:"tool_use",id:"two"}] },
+    {role:"user",content:[{type:"tool_result",tool_use_id:"one",content:"finished"}]}] },
+  { input: [{type:"function_call",call_id:"one"}, {type:"function_call",call_id:"two"},
+    {type:"function_call_output",call_id:"two",output:"ok"}] }
+])("does not switch during partial or provider-managed work %j", async body => {
+  const send = vi.fn(async () => quotaDenial());
+  const backup = vi.fn();
+  expect((await route(send, body, backup)).status).toBe(429);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect(backup).not.toHaveBeenCalled();
+});
+
+it("stops on a terminal ordinary rate limit", async () => {
+  const send = vi.fn(async () => quotaDenial(429, "too_many_requests"));
+  expect((await route(send, {})).status).toBe(429);
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("keeps another account eligible and re-admits a restored pair", async () => {
+  ctx.accounts = [{provider:"test",autoQuota_a:"exhausted"}];
+  const rows = async () => (await candidates({}, null, "one")).map(m=>m.id);
+  expect(await rows()).toEqual(["test/b"]);
+  ctx.accounts.push({provider:"test"});
+  expect(await rows()).toContain("test/a");
+  ctx.accounts.pop();
+  ctx.accounts[0].autoQuota_a = null;
+  expect(await rows()).toContain("test/a");
 });

@@ -1,4 +1,5 @@
-import { isPreflight } from "open-sse/services/creditRecovery.js";
+import { quotaBlocked } from "./autoQuota.js";
+import { isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
 import { choose, freshTurn } from "./exploration.js";
 import { requestTask } from "./coldRanking.js";
@@ -42,7 +43,7 @@ export async function clientId(request) {
   return record?.isActive === false ? "" : record?.id || "";
 }
 
-export async function candidates(options, access, client) {
+export async function candidates(options, access, client, unavailable = null) {
   const db = await store();
   const events = db.all(
     "SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts WHERE client=? ORDER BY at DESC LIMIT 2000",
@@ -63,8 +64,11 @@ export async function candidates(options, access, client) {
     const { provider, model } = info;
     const accounts = connections.filter((c) => c.provider === provider);
     if (!accounts.length || !model || model !== m.id.slice(m.id.indexOf("/") + 1)) continue;
-    if (accounts.every((c) => isModelLockActive(c, model))) continue;
     if (await enforceKeyAccessResolved(access, m.id, provider, model)) continue;
+    if (accounts.every(c => quotaBlocked(c, model) || isModelLockActive(c, model))) {
+      unavailable?.add(provider + "/" + model);
+      continue;
+    }
     const rates = await getPricingForModel(provider, model);
     const price =
       Number.isFinite(rates?.input) && Number.isFinite(rates.output) ? rates.input + rates.output : null;
@@ -99,6 +103,41 @@ const pins = new Map();
 
 // A new user turn may contain old tool results in its history. Only replay a
 // stateless inference request, never an active tool exchange or hosted action.
+function completeBatch(messages, index) {
+  // Some clients split parallel tool results across messages. A partial batch
+  // must not be forwarded to a new model while another call is still pending.
+  const ids = new Set();
+  let foundCall = false;
+  for (let i = index; i >= 0; i--) {
+    const msg = messages[i];
+    if (!msg) return false;
+    const items = Array.isArray(msg.content) ? msg.content : [];
+    const results = items.filter(p => p?.type === "tool_result");
+    if (msg.role === "tool" || results.length || /_call_output$/.test(msg.type)) {
+      if (foundCall) break;
+      if (msg.tool_calls || msg.function_call || items.some(p => p?.type === "tool_use") ||
+          (msg.role === "tool" && msg.content == null) || results.some(p => p.content == null) ||
+          (/_call_output$/.test(msg.type) && msg.output == null)) return false;
+      const outputs = results.length ? results.map(p => p.tool_use_id) : [msg.tool_call_id ?? msg.call_id];
+      for (const id of outputs) {
+        if (typeof id !== "string" || !id || ids.has(id)) return false;
+        ids.add(id);
+      }
+      continue;
+    }
+    const calls = [...(Array.isArray(msg.tool_calls) ? msg.tool_calls : []),
+      ...items.filter(p => p?.type === "tool_use")];
+    if (/_call$/.test(msg.type)) calls.push({ id: msg.call_id });
+    if (!calls.length) {
+      if (msg.role === "system" || msg.role === "developer" || msg.type === "reasoning") continue;
+      break;
+    }
+    foundCall = true;
+    if (calls.some(call => !ids.delete(call?.id))) return false;
+  }
+  return !foundCall || ids.size === 0;
+}
+
 function continuityReason(body) {
   if (body.previous_response_id || body.conversation || body.background || body.mcp_servers?.length ||
       body.continuationToken || body.container) return "stateful";
@@ -116,7 +155,9 @@ function continuityReason(body) {
       msg.role === "user" && !toolPart(msg) && Array.isArray(msg.content) &&
       msg.content.some(p => p?.type === "tool_result" && p.tool_use_id && p.content != null) &&
       msg.content.every(p => p?.type === "text" || (p?.type === "tool_result" && p.tool_use_id && p.content != null));
-    if (result && !msg.tool_calls && !msg.function_call) return "completed_tool";
+    if (result && !msg.tool_calls && !msg.function_call) {
+      return completeBatch(messages, i) ? "completed_tool" : "tool_exchange";
+    }
     if (msg.role === "tool" || msg.role === "function" || msg.tool_call_id ||
         msg.tool_calls?.length || msg.function_call || toolPart(msg) ||
         (Array.isArray(msg.content) && msg.content.some(toolPart))) return "tool_exchange";
@@ -181,6 +222,7 @@ export async function dispatchAuto({
     Math.ceil(size / 4) +
     Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
   const task = requestTask(body);
+  const excluded = new Set();
   const ranked = await candidates(
     {
       policy,
@@ -192,6 +234,7 @@ export async function dispatchAuto({
     },
     access,
     client,
+    excluded,
   );
   const db = await store();
   const fail = () =>
@@ -207,7 +250,6 @@ export async function dispatchAuto({
   const canReduce = !continuity || completed;
   const pick = policy !== "best" && !pin && !continuation && freshTurn(body) ? choose(ranked, settings) : null;
   const ordered = pick ? [pick.model, ...ranked] : ranked;
-  const excluded = new Set();
   const attempts = [];
   const seen = new Set();
   for (const m of ordered) {
@@ -223,6 +265,7 @@ export async function dispatchAuto({
   });
   const detail = { task, attempts: [], excluded: {}, alternatives: attempts.slice(0, 3).map(summary) };
   for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
+  let fallbackReason;
   const started = Date.now();
   const saveDecision = () => {
     if (settings.autoLearning === false || request.signal?.aborted) return;
@@ -236,7 +279,8 @@ export async function dispatchAuto({
   // go directly to the backup when the primary is still cooling down.
   const backup = async (reason) => {
     const blocked = request.signal?.aborted ? "aborted"
-      : continuation && !completed && reason !== "payment_required" ? "continuation"
+      : completed && !attempts.length && !excluded.size ? "no_authorized_candidate"
+      : continuation && !completed && reason !== "payment_required" && reason !== "credits_exhausted" ? "continuation"
       : contextMarker ? "context_requirement"
       : !onEmpty ? "no_combo"
       : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
@@ -251,7 +295,10 @@ export async function dispatchAuto({
     detail.backup = { reason, status: response?.status, model: response?.headers.get("x-9router-model") };
     saveDecision();
     decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
-    return response;
+    if (!response) return response;
+    const headers = new Headers(response.headers);
+    headers.set("x-hiverouter-fallback-reason", fallbackReason || reason);
+    return new Response(response.body, { status: response.status, headers });
   };
   if (!attempts.length) return (await backup("no_eligible_model")) ?? fail();
   if (continuity && !completed && pin && attempts[0].id !== pin.id) {
@@ -294,12 +341,19 @@ export async function dispatchAuto({
     const mode = index ? "failover" : pick?.mode ?? (pin?.id === m.id ? "pinned" : "exploit");
     const status = response.status;
     const ms = Date.now() - start;
-    detail.attempts.push({ ...summary(m), mode, status, guard: continuity });
-    saveDecision();
-    const payment = status === 402;
-    const retry = (payment || [429, 502, 503, 504].includes(status)) &&
-      response.headers.get("x-should-retry") !== "false";
+    const exhausted = isExhausted(response);
+    const payment = status === 402 || exhausted;
+    const reason = exhausted ? "credits_exhausted" : payment ? "payment_required"
+      : status === 429 ? "rate_limit" : "unavailable";
+    const retry = exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
+      response.headers.get("x-should-retry") !== "false");
     const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
+    const advance = retry && !request.signal?.aborted && !protectedTurn;
+    if (advance) fallbackReason = reason;
+    detail.attempts.push({ ...summary(m), mode, status, guard: continuity,
+      reason: !response.ok && retry ? reason : undefined,
+      blocked: !response.ok && protectedTurn ? "continuation" : undefined });
+    saveDecision();
     if (!request.signal?.aborted && settings.autoLearning !== false) {
       try {
         db.run("INSERT INTO auto_attempts (id,client,model,at,ms,status,ok,task,mode) VALUES (?,?,?,?,?,?,?,?,?)", [
@@ -311,7 +365,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          mode,
+          exhausted ? "credits_exhausted" : mode,
         ]);
         db.run(
           "DELETE FROM auto_attempts WHERE rowid <= (SELECT rowid FROM auto_attempts ORDER BY rowid DESC LIMIT 1 OFFSET 10000)",
@@ -323,12 +377,12 @@ export async function dispatchAuto({
     if (!response.ok || index > 0) {
       decision("result", { id, model: m.id, status, ms,
         reason: request.signal?.aborted ? "aborted" : response.ok ? "recovered" :
-          !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? "payment_required" : "retryable" });
+          !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? reason : "retryable" });
     }
-    if (retry && !request.signal?.aborted && !protectedTurn) {
+    if (advance) {
       excluded.add(m.provider + "/" + m.model);
       if (index + 1 === maxAttempts) {
-        const result = await backup(payment ? "payment_required" : "attempts_exhausted");
+        const result = await backup(payment ? reason : "attempts_exhausted");
         if (result) {
           await response.body?.cancel().catch(() => {});
           return result;
@@ -339,7 +393,7 @@ export async function dispatchAuto({
           const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider);
           if (other > index + 1) attempts.splice(index + 1, 0, attempts.splice(other, 1)[0]);
         }
-        decision("next_model", { from: m.id, to: attempts[index + 1].id, status });
+        decision("next_model", { from: m.id, to: attempts[index + 1].id, status, reason });
         await response.body?.cancel().catch(() => {});
         continue;
       }
@@ -349,6 +403,7 @@ export async function dispatchAuto({
       pins.set(pinKey, { id: m.id, expires: Date.now() + 1800000 });
     }
     const headers = new Headers(response.headers);
+    if (fallbackReason) headers.set("x-hiverouter-fallback-reason", fallbackReason);
     headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);
     headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + m.model);

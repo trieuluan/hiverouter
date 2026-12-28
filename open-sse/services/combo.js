@@ -1,4 +1,4 @@
-import { isPreflight } from "./creditRecovery.js";
+import { isExhausted, isPreflight } from "./creditRecovery.js";
 /**
  * Shared combo (model combo) handling with fallback support
  */
@@ -501,7 +501,7 @@ export async function handleComboChat({
 
     try {
       const result = defer ? await run(body, modelStr, defer) : await run(body, modelStr);
-      if (result.headers?.get?.("x-should-retry") === "false" ||
+      if ((!isExhausted(result) && result.headers?.get?.("x-should-retry") === "false") ||
           (paymentOnly && !isPreflight(result))) return result;
 
       // Success (2xx). A 2xx is necessary but NOT sufficient: Gemini aborts (e.g.

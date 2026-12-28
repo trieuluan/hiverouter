@@ -1,4 +1,4 @@
-import { executeWithCredit, propagatePreflight } from "../services/creditRecovery.js";
+import { executeWithCredit, inspectCreditDenial, propagatePreflight } from "../services/creditRecovery.js";
 import { detectFormat, getTargetFormat, resolveTransport } from "../services/provider.js";
 import { translateRequest } from "../translator/index.js";
 import { AntigravityInlineDataError } from "../translator/errors.js";
@@ -446,6 +446,11 @@ export async function handleChatCore({ body, modelInfo, credentials, accountChan
       ? await executeWithCredit((options) => executor.execute(options), args, getCreditPricing)
       : await executor.execute(args);
     providerResponse = result.response;
+    // A protected tool exchange cannot be retried. Remember only its quota
+    // denial so future turns do not select the exhausted account again.
+    if (autoAttempt && !getCreditPricing && !args.signal?.aborted) {
+      await inspectCreditDenial(providerResponse, args.body);
+    }
     providerUrl = result.url;
     providerHeaders = result.headers;
     finalBody = result.transformedBody;
