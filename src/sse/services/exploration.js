@@ -26,6 +26,7 @@ export function choose(rows, settings, random = Math.random) {
   const opts = explorationOptions(settings);
   if (!best || !opts.autoExploration || settings.autoLearning === false || best.ranking.pinned) return null;
   const candidates = rest.filter((m) =>
+    m.ranking.priority === best.ranking.priority &&
     !(m.provider === best.provider && m.model === best.model) &&
     m.ranking.prior >= best.ranking.prior - 0.12 &&
     (!best.ranking.tools || m.ranking.tools) &&

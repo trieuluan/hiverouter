@@ -1,3 +1,5 @@
+import { responsesRecovery } from "../translator/concerns/responsesRecovery.js";
+import { buildStreamErrorBytes } from "./streamHelpers.js";
 import { translateResponse, initState } from "../translator/index.js";
 import { FORMATS } from "../translator/formats.js";
 import { PROVIDERS } from "../config/providers.js";
@@ -230,7 +232,12 @@ export function createSSEStream(options = {}) {
     return { skip: false, output, responsesTerminal };
   };
 
-  const emitTranslatedChunk = (upstreamChunk, controller) => {
+  const recovery = state && targetFormat === FORMATS.OPENAI_RESPONSES &&
+    sourceFormat !== FORMATS.OPENAI_RESPONSES ? responsesRecovery() : null;
+  const emitTranslatedChunk = (chunk, controller) => {
+    for (const frame of recovery ? recovery.accept(chunk) : [chunk]) emitFrame(frame, controller);
+  };
+  const emitFrame = (upstreamChunk, controller) => {
     const translated = translateResponse(targetFormat, sourceFormat, upstreamChunk, state);
 
     if (translated?._openaiIntermediate) {
@@ -702,6 +709,17 @@ export function createSSEStream(options = {}) {
           }
         }
 
+        if (recovery) {
+          emitTranslatedChunk(null, controller);
+          const stats = recovery.stats;
+          if (stats.recovered || (!stats.text && !stats.tools) || stats.finish === "translation_error")
+            console.info("[SSE recovery]", JSON.stringify(stats));
+          if (stats.finish === "translation_error") {
+            controller.enqueue(buildStreamErrorBytes(502, "router_translation_error", sourceFormat));
+            finalizeStream();
+            return;
+          }
+        }
         const flushed = translateResponse(targetFormat, sourceFormat, null, state);
 
         if (flushed?._openaiIntermediate) {

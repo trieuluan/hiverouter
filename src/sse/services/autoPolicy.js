@@ -1,3 +1,4 @@
+import { qualityTier, tierPriority } from "./qualityTiers.js";
 import { coldPriors } from "./coldRanking.js";
 export const policies = ["balanced", "fast", "economy", "best", "free", "local"];
 export function autoPolicy(id) {
@@ -12,12 +13,12 @@ export function autoPolicy(id) {
 export function rankModels(
   pool,
   events,
-  { policy, needs = [], minContext = 0, maxPrice, now = Date.now(), sticky, task = "general", benchmarks },
+  { policy, needs = [], minContext = 0, maxPrice, now = Date.now(), sticky, task = "general", benchmarks, hints },
 ) {
   const priors = coldPriors(pool, task, benchmarks);
   const stats = new Map();
   for (const e of events) {
-    if (e.mode === "credits_exhausted" || e.mode === "in_flight_budget_exhausted") continue; // Account availability is tracked separately.
+    if (["credits_exhausted", "in_flight_budget_exhausted", "router_translation_error", "empty_stream", "stream_interrupted"].includes(e.mode)) continue; // Account availability is tracked separately.
     const s = stats.get(e.model) || { n: 0, visits: 0, verified: 0, last: -1, w: 0, errors: 0, latency: 0, pass: 0, judged: 0, until: 0 };
     // Payment rejection is specific to the available budget, not model quality.
     if (e.status === 402 || e.status === 429) s.until = Math.max(s.until, e.at + 60000);
@@ -102,12 +103,14 @@ export function rankModels(
         verified: s?.verified || 0,
         lastMode: s?.mode || null,
         ...cold,
+        ...qualityTier(m, cold, s, quality, hints),
         task,
         pinned: sticky === m.id,
         history: (s?.judged || 0) / ((s?.judged || 0) + 4),
         points,
         score,
       };
+      ranking.priority = tierPriority(ranking, policy, task);
       return {
         ...m,
         reason,
@@ -122,6 +125,8 @@ export function rankModels(
     .sort(
       (a, b) =>
         Number(!!a.reason) - Number(!!b.reason) ||
+        Number(b.ranking.pinned) - Number(a.ranking.pinned) ||
+        b.ranking.priority - a.ranking.priority ||
         b.score - a.score ||
         (policy === "best" ? b.ranking.evidence - a.ranking.evidence ||
           Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) ||

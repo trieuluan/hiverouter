@@ -224,10 +224,25 @@ export default function AutoRouting() {
     );
   }
 
+  function tierLabel(r) {
+    if (!r?.tier) return null;
+    const tier = {
+      high: t("High", "Cao"), standard: t("Standard", "Tiêu chuẩn"),
+      light: t("Light", "Nhẹ"), unknown: t("Unrated", "Chưa phân hạng"),
+    }[r.tier];
+    const source = {
+      family: t("estimated from Aider family results", "ước tính từ Aider cùng dòng"),
+      catalog: t("catalog", "danh mục"), benchmark: t("benchmark", "benchmark"),
+      feedback: t("verified outcomes", "kết quả xác minh"),
+    }[r.tierSource];
+    return source ? tier + " · " + source : tier;
+  }
+
   function explanation(m) {
     const r = m.ranking;
     if (!r || m.reason) return null;
     const signals = [
+      tierLabel(r),
       r.pinned && t("Session pinned", "Giữ model của phiên"),
       r.history > 0 && t("Task history", "Lịch sử tác vụ") + " " + Math.round(r.history * 100) + "%",
       r.benchmark != null && r.benchmarkSource + " · " + r.benchmarkTask + " " + (100 * r.benchmark).toFixed(1) + "%",
@@ -313,8 +328,14 @@ export default function AutoRouting() {
         {d.attempts.map(m => (
           <div key={m.model} className="border-t border-border pt-2">
             <span className="font-mono">{m.model}</span> · {modes[m.mode] ?? m.mode} · HTTP {m.status}
+            {m.ranking?.tier && <p className={muted}>
+              {m.downgraded && t("Lower tier after fallback · ", "Hạ phân khúc sau khi chuyển dự phòng · ")}{tierLabel(m.ranking)}
+            </p>}
             {m.reason && <p className="text-amber-600">
-              {m.blocked ? t("Continuation protected", "Giữ nguyên lượt đang chạy") : t("Fallback", "Chuyển dự phòng")} · {({
+              {m.stopped ? t("Stopped without replay", "Đã dừng để tránh chạy lại") : m.blocked ? t("Continuation protected", "Giữ nguyên lượt đang chạy") : t("Fallback", "Chuyển dự phòng")} · {({
+                empty_stream: t("No usable output", "Không có nội dung trả lời hoặc lệnh gọi công cụ"),
+                router_translation_error: t("Inconsistent stream data", "Dữ liệu không nhất quán khi chuyển đổi luồng"),
+                stream_interrupted: t("Stream interrupted", "Luồng phản hồi bị gián đoạn"),
                 in_flight_budget_exhausted: t("Budget reserved by active requests", "Các yêu cầu đang chạy đã giữ ngân sách"),
                 credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"),
                 payment_required: t("Credit limit", "Vượt ngân sách"),

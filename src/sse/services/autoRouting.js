@@ -1,3 +1,4 @@
+import { familyHints } from "./qualityTiers.js";
 import { capacity } from "./backgroundQuota.js";
 import { budgetUntil, pauseProvider, quotaBlocked } from "./autoQuota.js";
 import { budgetReset, isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
@@ -83,7 +84,7 @@ export async function candidates(options, access, client, unavailable = null, pa
   const events = db.all(
     `SELECT model,at,ms,status,ok,verdict,task,mode FROM auto_attempts
      WHERE (? IS NULL OR client=?) AND (? IS NULL OR role=?)
-     AND mode IS NOT 'in_flight_budget_exhausted' ORDER BY at DESC LIMIT 2000`,
+     AND COALESCE(mode,'') NOT IN ('in_flight_budget_exhausted','router_translation_error','empty_stream','stream_interrupted') ORDER BY at DESC LIMIT 2000`,
     [client, client, options.role ?? null, options.role ?? null],
   );
   const connections = (await getProviderConnections()).filter((c) => c.isActive !== false);
@@ -140,7 +141,7 @@ export async function candidates(options, access, client, unavailable = null, pa
   for (const [name,score] of Object.entries(catalog?.coding ?? {})) {
     if (!Object.hasOwn(local?.coding ?? {},name)) benchmarks.coding[name] = { score, source: "Aider Polyglot" };
   }
-  return rankModels(pool, events, { ...options, benchmarks });
+  return rankModels(pool, events, { ...options, benchmarks, hints: familyHints(catalog?.coding) });
 }
 
 const pins = new Map();
@@ -290,7 +291,7 @@ export async function dispatchAuto({
   const saved = pins.get(pinKey);
   const continuity = continuityReason(body);
   if (saved?.expires <= Date.now()) pins.delete(pinKey);
-  const pin = policy === "best" && !continuity ? null : pins.get(pinKey);
+  const pin = (policy === "best" || (policy === "balanced" && task !== "general")) && !continuity ? null : pins.get(pinKey);
   const needs = [...required];
   if (body.tools?.length) needs.push("tools");
   // Lower bound only. Do not presume an unknown window can accept a long input.
@@ -421,12 +422,16 @@ export async function dispatchAuto({
       decision("stop", { id, reason: request.signal?.aborted || error?.name === "AbortError" ? "aborted" : "dispatch_error" });
       throw error;
     }
+    let streamIssue;
     if (response.ok && response.body && response.headers.get("content-type")?.includes("text/event-stream")) {
       const peek = await peekStreamForContent(response.body);
-      if (peek.outcome === "empty" && !isNoRetryFinish(peek.finishReason)) {
+      if (peek.outcome === "empty" && (peek.finishReason === "router_translation_error" || !isNoRetryFinish(peek.finishReason))) {
+        streamIssue = peek.error ? "stream_interrupted" :
+          peek.finishReason === "router_translation_error" ? "router_translation_error" : "empty_stream";
+        decision("stream", { id, reason: streamIssue, finish: peek.finishReason, chunks: peek.head.length });
         await peek.reader.cancel().catch(() => {});
         response = Response.json(
-          { error: { code: "empty_stream", message: "Upstream returned no content" } },
+          { error: { code: streamIssue, message: streamIssue } },
           { status: 502 },
         );
       } else {
@@ -454,15 +459,17 @@ export async function dispatchAuto({
     const exhausted = isExhausted(response);
     const payment = temporary || status === 402 || exhausted;
     const unsupported = await unsupportedModel(response);
-    const reason = temporary ? "in_flight_budget_exhausted" : unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
-      : status === 429 ? "rate_limit" : "unavailable";
+    const reason = streamIssue ?? (temporary ? "in_flight_budget_exhausted" : unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
+      : status === 429 ? "rate_limit" : "unavailable");
     const retry = temporary || unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
       response.headers.get("x-should-retry") !== "false");
     const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
-    const advance = retry && !request.signal?.aborted && !protectedTurn;
+    const advance = !["router_translation_error", "stream_interrupted"].includes(streamIssue) && retry && !request.signal?.aborted && !protectedTurn;
     if (advance) fallbackReason = reason;
-    detail.attempts.push({ ...summary(m), mode, status, guard: continuity, retryAt: reset || undefined,
+    const downgraded = index > 0 && m.ranking.priority < attempts[0].ranking.priority;
+    detail.attempts.push({ ...summary(m), mode, status, downgraded, guard: continuity, retryAt: reset || undefined,
       reason: !response.ok && retry ? reason : undefined,
+      stopped: !!streamIssue && !advance,
       blocked: !response.ok && protectedTurn ? "continuation" : undefined });
     saveDecision();
     if (!request.signal?.aborted && settings.autoLearning !== false) {
@@ -476,7 +483,7 @@ export async function dispatchAuto({
           status,
           Number(response.ok),
           task,
-          temporary ? reason : exhausted ? "credits_exhausted" : mode,
+          streamIssue ?? (temporary ? reason : exhausted ? "credits_exhausted" : mode),
           role,
         ]);
         db.run(
@@ -489,7 +496,7 @@ export async function dispatchAuto({
     if (!response.ok || index > 0) {
       decision("result", { id, model: m.id, status, ms,
         reason: request.signal?.aborted ? "aborted" : response.ok ? "recovered" :
-          !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? reason : "retryable" });
+          streamIssue ? streamIssue : !retry ? "non_retryable" : protectedTurn ? "continuation" : payment ? reason : "retryable" });
     }
     if (advance) {
       excluded.add(m.provider + "/" + m.model);
@@ -502,7 +509,7 @@ export async function dispatchAuto({
       } else {
         if (payment) {
           // Prefer another eligible provider with a separate credit balance.
-          const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider);
+          const other = attempts.findIndex((candidate, i) => i > index && candidate.provider !== m.provider && candidate.ranking.priority === attempts[index + 1].ranking.priority);
           if (other > index + 1) attempts.splice(index + 1, 0, attempts.splice(other, 1)[0]);
         }
         decision("next_model", { from: m.id, to: attempts[index + 1].id, status, reason });

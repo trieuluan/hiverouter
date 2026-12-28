@@ -1,3 +1,4 @@
+import { familyHints } from "../../src/sse/services/qualityTiers.js";
 import { it, expect } from "vitest";
 import { rankModels } from "../../src/sse/services/autoPolicy.js";
 import { requestTask } from "../../src/sse/services/coldRanking.js";
@@ -135,4 +136,19 @@ it("uses new text alongside a tool result and does not revive old tasks for medi
     {role:"user",content:[{type:"tool_result",content:"review"},{type:"text",text:"viết hàm"}]}];
   expect(requestTask({messages})).toBe("coding");
   expect(requestTask({input:[...messages,{role:"user",content:[{type:"input_image"}]}]})).toBe("general");
+});
+
+it("uses family evidence only as a hint and promotes exact verified quality", () => {
+  const hints = familyHints({"vendor-3-1-small-20240101":0.28,"vendor-plus-5 (extended)":0.72});
+  const models = [{id:"provider/vendor-small-8",price:0},{id:"provider/vendor-plus-8",price:100}];
+  for (const policy of ["best","balanced"]) {
+    const opts = {policy,task:"coding",hints,now:1};
+    const rows = rankModels(models,[],opts);
+    expect(rows[0].id).toBe(models[1].id);
+    expect(rows[1].ranking).toMatchObject({tier:"light",benchmark:null,verified:0});
+    const events = Array(10).fill({model:models[0].id,ms:2,at:1,task:"coding",verdict:"pass",ok:1,status:200});
+    expect(rankModels(models,events,opts)[0].id).toBe(models[0].id);
+    expect(rankModels(models,[],{...opts,sticky:models[0].id})[0].id).toBe(models[0].id);
+  }
+  expect(rankModels(models,[],{policy:"balanced",hints})[0].id).toBe(models[0].id);
 });

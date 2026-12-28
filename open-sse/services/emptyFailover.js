@@ -95,6 +95,8 @@ function inspectResponsesEvent(obj) {
       content = RESPONSES_TOOL_ITEMS.has(obj.item?.type) || /_call$/.test(obj.item?.type);
       break;
     case RESPONSES_EVENT.COMPLETED:
+      if (obj.response?.output?.some?.(it => /_call$/.test(it.type) ||
+          it.content?.some?.(p => nonEmptyString(p.text) || p.type === "refusal"))) content = true;
       finishReason = OPENAI_FINISH.STOP;
       break;
     case RESPONSES_EVENT.INCOMPLETE:
@@ -112,6 +114,10 @@ function inspectResponsesEvent(obj) {
 export function inspectSSELine(line) {
   const parsed = parseSSELine(line.trimStart());
   if (!parsed || parsed.done) return { content: false, finishReason: null };
+  if (parsed.error?.message === "router_translation_error")
+    return { content: false, finishReason: "router_translation_error" };
+  if (parsed.type === "response.refusal.delta" || parsed.type === "response.refusal.done")
+    return { content: true, finishReason: "content_filter" };
   if (typeof parsed.type === "string" && !Array.isArray(parsed.choices)) {
     return parsed.type.startsWith(RESPONSES_EVENT_PREFIX) ? inspectResponsesEvent(parsed) : inspectClaudeEvent(parsed);
   }
@@ -141,6 +147,7 @@ export function scanSSEBuffer(text, state = { sawContent: false, finishReason: n
 // is legitimate and would recur on every candidate (safety / recitation / blocklist /
 // prohibited-content). Everything else that finished empty is retryable.
 export function isNoRetryFinish(finishReason) {
+  if (finishReason === "router_translation_error") return true;
   if (!finishReason) return false;
   return NO_RETRY_EMPTY_FINISH.has(String(finishReason).toLowerCase());
 }

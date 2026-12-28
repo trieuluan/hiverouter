@@ -575,3 +575,22 @@ it("preserves an HTTP-date wait hint on an unsafe tool turn without exposing ups
     vi.useRealTimers();
   }
 });
+
+it("does not penalize the model or replay conflicting tool events", async () => {
+  const send = vi.fn(async () => new Response('data: {"type":"error","error":{"message":"router_translation_error"}}\n\n', {
+    headers: { "content-type": "text/event-stream" },
+  }));
+  const response = await run(send);
+  expect(response.status).toBe(502);
+  expect(send).toHaveBeenCalledTimes(1);
+  expect((await candidates({}, null, "one"))[0]).toMatchObject({id:"test/a", samples:0, reason:null});
+});
+it("does not retry an interrupted stream or lower the model score", async () => {
+  const send = vi.fn(async () => new Response(new ReadableStream({
+    start(controller) { controller.error(new Error("broken")); },
+  }), {headers: {"content-type": "text/event-stream"}}));
+  const result = await run(send);
+  expect((await result.json()).error.code).toBe("stream_interrupted");
+  expect(send).toHaveBeenCalledTimes(1);
+  expect((await candidates({},null,"one"))[0].samples).toBe(0);
+});
