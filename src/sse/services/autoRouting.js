@@ -1,3 +1,4 @@
+import { capacity } from "./backgroundQuota.js";
 import { quotaBlocked } from "./autoQuota.js";
 import { isExhausted, isPreflight } from "open-sse/services/creditRecovery.js";
 import * as log from "../utils/logger.js";
@@ -17,6 +18,34 @@ import { getModelInfo } from "./model.js";
 import { enforceKeyAccessResolved, extractClientApiKey } from "./keyAccess.js";
 import { rankModels, autoPolicy, allowsComboFallback } from "./autoPolicy.js";
 import { isFreeModel } from "open-sse/providers/pricing.js";
+
+// Only a model-level rejection allows rerouting. Preserve the original error body.
+async function unsupportedModel(response) {
+  if (response.status !== 400 || !response.body || response.headers.get("x-should-retry") === "false") return false;
+  const reader = response.clone().body.getReader();
+  const timer = setTimeout(() => void reader.cancel().catch(() => {}), 1000);
+  try {
+    let text = "";
+    const decoder = new TextDecoder();
+    while (text.length < 8192) {
+      const { done, value } = await reader.read();
+      if (done) {
+        let err = JSON.parse(text + decoder.decode())?.error;
+        const wrapped = /^\[400\]:\s*(\{[\s\S]*\})\s*$/.exec(err?.message);
+        if (wrapped) err = JSON.parse(wrapped[1])?.error;
+        return ["model_not_found", "unsupported_model"].includes(err?.code) ||
+          /^(?:\[400\]:?\s*)?(?:unsupported|unknown) model(?:\s+[^\s]+)?$/i.test(err?.message?.trim());
+      }
+      text += decoder.decode(value, { stream: true });
+    }
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    void reader.cancel().catch(() => {});
+  }
+  return false;
+}
 
 const initialized = new WeakSet();
 export async function store() {
@@ -77,6 +106,7 @@ export async function candidates(options, access, client, unavailable = null) {
       unavailable?.add(provider + "/" + model);
       continue;
     }
+    if (options.background && !accounts.every(c => capacity(c.id, model).state === "available")) continue;
     const rates = await getPricingForModel(provider, model);
     const price =
       Number.isFinite(rates?.input) && Number.isFinite(rates.output) ? rates.input + rates.output : null;
@@ -245,12 +275,14 @@ export async function dispatchAuto({
     Math.ceil(size / 4) +
     Number(body.max_tokens || body.max_output_tokens || body.max_completion_tokens || 0);
   const excluded = new Set();
+  const background = request.headers.get("x-hiverouter-background") === "benchmark";
   const ranked = await candidates(
     {
       policy,
       needs,
       role,
       task,
+      background,
       sticky: pin?.id ?? null,
       minContext: contextMarker ? 1000000 : budget,
       maxPrice: settings.autoMaxPrice,
@@ -312,7 +344,7 @@ export async function dispatchAuto({
       : continuation && !completed && reason !== "payment_required" && reason !== "credits_exhausted" ? "continuation"
       : contextMarker ? "context_requirement"
       : !onEmpty ? "no_combo"
-      : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
+      : background ? "background_quota" : !allowsComboFallback(policy, settings.autoMaxPrice) ? "policy_or_budget" : null;
     if (blocked) {
       detail.blocked = blocked;
       saveDecision();
@@ -347,6 +379,10 @@ export async function dispatchAuto({
     decision("attempt", { id, model: m.id, continuation, guard: continuity || (hosted ? "hosted_tools" : undefined) });
     let response;
     try {
+      if (background) {
+        const accounts = (await getProviderConnections()).filter(c => c.isActive !== false && c.provider === m.provider);
+        if (!accounts.length || accounts.some(c => quotaBlocked(c, m.model) || isModelLockActive(c, m.model) || capacity(c.id,m.model).state !== "available")) continue;
+      }
       response = await sendAttempt(send, m, request.signal, continuation, canReduce);
     } catch (error) {
       decision("stop", { id, reason: request.signal?.aborted || error?.name === "AbortError" ? "aborted" : "dispatch_error" });
@@ -372,9 +408,10 @@ export async function dispatchAuto({
     const ms = Date.now() - start;
     const exhausted = isExhausted(response);
     const payment = status === 402 || exhausted;
-    const reason = exhausted ? "credits_exhausted" : payment ? "payment_required"
+    const unsupported = await unsupportedModel(response);
+    const reason = unsupported ? "unsupported_model" : exhausted ? "credits_exhausted" : payment ? "payment_required"
       : status === 429 ? "rate_limit" : "unavailable";
-    const retry = exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
+    const retry = unsupported || exhausted || ((payment || [429, 502, 503, 504].includes(status)) &&
       response.headers.get("x-should-retry") !== "false");
     const protectedTurn = continuation && !(payment && canReduce && isPreflight(response));
     const advance = retry && !request.signal?.aborted && !protectedTurn;

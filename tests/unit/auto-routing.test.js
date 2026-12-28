@@ -507,3 +507,15 @@ it.each([
   expect(backup).not.toHaveBeenCalled();
   expect(send.mock.calls[0].slice(1)).toEqual([true,false]);
 });
+
+it.each([
+  ["Unsupported model test/a", {}, 2],
+  ['[400]: {"error":{"message":"Unsupported model example"}}\n', {}, 2],
+  ["Unsupported model test/a", { messages: [{ role: "tool", tool_call_id: "1" }] }, 1],
+  ["Unsupported model parameter temperature", {}, 1],
+])("limits fallback for model rejection %s %j", async (message, body, calls) => {
+  const send = vi.fn(async () => Response.json({ error: { message } }, { status: 400 }));
+  const result = await route(send, body);
+  expect(send).toHaveBeenCalledTimes(calls);
+  expect((await result.json()).error.message).toBe(message);
+});

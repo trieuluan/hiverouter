@@ -1,3 +1,4 @@
+import { observeQuota } from "@/sse/services/backgroundQuota.js";
 // Ensure proxyFetch is loaded to patch globalThis.fetch
 import "open-sse/index.js";
 
@@ -204,6 +205,7 @@ export async function GET(request, { params }) {
       }
     }
 
+    observeQuota(connection.id, usage, readStartedAt);
     const recovered = recoveredQuota(connection, usage);
     if (Object.keys(recovered).length) {
       const current = await getProviderConnectionById(connection.id);
