@@ -1,3 +1,10 @@
+# v0.6.20 (2026-12-28)
+
+- Auto temporarily skips providers whose budget is reserved by active requests. It honors Retry-After and keeps temporary refusals out of model quality scores.
+- Safe fallback preserves completed tool results. The routing dashboard shows the reason and retry time.
+- Claude streaming emits a single completion even when an upstream repeats the finish event.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.20` and restart HiveRouter.
+
 # v0.6.19 (2026-12-28)
 
 - Background routing checks fresh account and model quota before dispatch, reserving capacity for interactive work. The authenticated capabilities endpoint exposes availability without sending inference requests.
