@@ -1,3 +1,10 @@
+# v0.6.16 (2026-12-28)
+
+- Auto switches models after a confirmed credit denial, including HTTP 429. Completed tool results can be reused while pending parallel calls and provider-managed continuations stay protected.
+- Auto excludes exhausted account and model pairs until the provider reset, a confirmed quota recovery or a successful direct request. Credit denials do not lower model quality scores.
+- Auto Routing shows why a request switched models. HiveDeck can read the reason from the response headers.
+- Update with `npm install -g @trieuluan/hiverouter@0.6.16` and restart HiveRouter.
+
 # v0.6.15 (2026-12-28)
 
 - Auto Best ranks eligible models by quality and verified feedback. It skips random exploration and removes price and latency from the score.
