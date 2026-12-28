@@ -1,3 +1,10 @@
+# v0.6.27 (2026-12-29)
+
+- Separate the last successful route from Auto rankings. Session continuity adds no points and equally ranked models share a position.
+- Rank Fast by successful response times and reliability. Keep quality signals for Best and account for price in Balanced.
+- Use provider metadata to restrict review routes to review tasks and avoid retrying aliases of the same backend in Auto and backup combos.
+- Show unavailable selections and exclusion reasons on demand.
+
 # v0.6.26 (2026-12-29)
 
 - Choose providers or individual models for Auto Routing. Apply the same eligibility checks to Auto backup combos and keep direct selections unchanged.
