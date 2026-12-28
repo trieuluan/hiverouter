@@ -887,3 +887,32 @@ it("uses review metadata and assigns equal ranks to ties in stable catalog order
   ]);
   expect((await rows("review")).every(m => m.rank === 1)).toBe(true);
 });
+
+it("selects an authorized extended alias on demand and preserves the logical session", async () => {
+  const base = { id: "test/base", context_length: 100, capabilities: { tools: true } };
+  const alias = { ...base, id: "test/base[1m]", upstreamModelId: "base", context_length: 2000 };
+  ctx.models = [alias, base];
+  const settings = {autoScope:[{provider:"test", models:["base"]}]};
+  const sessionId = crypto.randomUUID();
+  const send = vi.fn(async () => new Response("ok"));
+  const small = await route(send, {}, null, { settings, sessionId });
+  expect(small.headers.get("x-9router-model")).toBe("test/base");
+  const body = { ...structuredClone(completedTool), max_tokens: 150 };
+  const copy = structuredClone(body);
+  const large = await route(send, body, null, { settings, sessionId });
+  expect(large.headers.get("x-9router-model")).toBe("test/base[1m]");
+  expect(send.mock.calls[1][0]).toMatchObject({id:base.id,limits:{variant:"base[1m]"}});
+  expect(body).toEqual(copy);
+  expect((await route(send, body, null, {settings,access:[base.id]})).ok).toBe(false);
+  expect((await route(send, {max_tokens:3000}, null, {settings})).ok).toBe(false);
+  expect(send).toHaveBeenCalledTimes(2);
+});
+
+it("does not retry the base and extended routes as independent backends", async () => {
+  ctx.models = [{id:"test/base",context_length:50},
+    {id:"test/base[1m]",context_length:500,upstreamModelId:"base"},
+    {id:"test/other",context_length:500}];
+  const send = vi.fn(async () => new Response(null,{status:503}));
+  await route(send, {max_tokens:100});
+  expect(send.mock.calls.map(([m]) => m.model)).toEqual(["base","other"]);
+});

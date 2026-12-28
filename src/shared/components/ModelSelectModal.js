@@ -2,6 +2,7 @@
 
 import { useState, useMemo, useEffect } from "react";
 import PropTypes from "prop-types";
+import { contextVariants } from "@/sse/services/contextVariants";
 import Modal from "./Modal";
 import ProviderIcon from "./ProviderIcon";
 import CapacityBadges from "./CapacityBadges";
@@ -38,6 +39,7 @@ export default function ModelSelectModal({
   addedModelValues = [],
   closeOnSelect = true,
   allowProviderWildcard = false,
+  autoExtend = false,
 }) {
   // Live-fetched connections on modal open, fallback to activeProviders prop
   const [fetchedConnections, setFetchedConnections] = useState(null);
@@ -383,8 +385,28 @@ export default function ModelSelectModal({
       }
     });
 
+    if (autoExtend) {
+      for (const [provider, group] of Object.entries(groups)) {
+        const rows = liveModelsByProvider[provider] || getModelsByProviderId(provider);
+        const quotas = new Map(rows.map(row => [row.id, row.quotaFamily]));
+        const visible = new Set(group.models.map(m => m.id));
+        const variants = contextVariants(rows.filter(m => visible.has(m.id)).map(m => ({
+          ...m, autoProvider: provider, context_length: m.contextLength ?? getCaps(group.alias + "/" + m.id)?.contextWindow,
+        })));
+        const hidden = new Set([...variants.values()].map(m => m.id));
+        group.models = group.models
+          .filter(m => !hidden.has(m.id) || addedModelValues.includes(m.value))
+          .map(m => {
+            const variant = variants.get(m.id);
+            return variant ? { ...m, name: m.name + " · Auto → " + variant.context_length.toLocaleString() }
+              : quotas.get(m.id)
+                ? { ...m, name: m.name + " · " + quotas.get(m.id) }
+                : m;
+          });
+      }
+    }
     return groups;
-  }, [filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, liveModelsByProvider]);
+  }, [getCaps, autoExtend, addedModelValues, filteredActiveProviders, modelAliases, allProviders, providerNodes, customModels, disabledModels, kindFilter, effectiveConnections, deactivatedProviderIds, liveModelsByProvider]);
 
   // Parse search query into structured query (regex, positive tokens, negative tokens)
   const parsedQuery = useMemo(() => parseSearchQuery(searchQuery), [searchQuery]);
@@ -763,4 +785,5 @@ ModelSelectModal.propTypes = {
   addedModelValues: PropTypes.arrayOf(PropTypes.string),
   closeOnSelect: PropTypes.bool,
   allowProviderWildcard: PropTypes.bool,
+  autoExtend: PropTypes.bool,
 };

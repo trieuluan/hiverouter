@@ -1,3 +1,4 @@
+import { contextVariants, requiredContext, selectContext } from "./contextVariants.js";
 import { inScope, requestFeatures, incompatible, rememberDenial } from "./autoScope.js";
 import { continuityReason, hasHostedTools } from "./continuity.js";
 import { contextBudget } from "./autoContext.js";
@@ -98,6 +99,7 @@ export async function candidates(options, access, client, unavailable = null, pa
     localOnly: options.policy === "local",
   });
   const pool = [];
+  const variants = contextVariants(models);
   for (const m of models) {
     if (m.owned_by === "combo" || !m.id.includes("/") || autoPolicy(m.id)) continue;
     const info = m.autoProvider
@@ -107,21 +109,30 @@ export async function candidates(options, access, client, unavailable = null, pa
     const accounts = connections.filter((c) => c.provider === provider);
     if (!accounts.length || !model || model !== m.id.slice(m.id.indexOf("/") + 1)) continue;
     if (await enforceKeyAccessResolved(access, m.id, provider, model)) continue;
-    options.catalog?.push({ provider, model, id: m.id });
+    const variant = variants.get(m.id);
+    const alias = variant?.id.slice(variant.id.indexOf("/") + 1);
+    const allowed = variant && !(await enforceKeyAccessResolved(access, variant.id, provider, alias));
+    const limits = selectContext(m, allowed ? variant : null, options.minContext);
+    options.catalog?.push({ provider, model, id: m.id, extended: limits.extended });
+    if (m.id.endsWith("[1m]") && variants.has(m.id.slice(0, -4)) &&
+        inScope(options.scope, provider, model.slice(0, -4)) && !options.catalog &&
+        !(await enforceKeyAccessResolved(access, m.id.slice(0, -4), provider, model.slice(0, -4)))) continue;
     if (!inScope(options.scope, provider, model)) continue;
+    const target = limits.variant || model;
     const key = provider + "/" + model;
     const backend = JSON.stringify([provider, m.upstreamModelId || model]);
     const reject = incompatibility => {
       unavailable?.add(key);
       if (options.includeUnavailable || incompatibility.startsWith("Missing ") || incompatibility === "Review only") {
-        pool.push({ id: m.id, provider, model, backend, incompatibility });
+        pool.push({ id: m.id, provider, model, backend, limits, incompatibility });
       }
     };
     if (m.quotaFamily === "review" && options.task && options.task !== "review") {
       reject("Review only");
       continue;
     }
-    const missing = incompatible(key, m.capabilities, options.features);
+    const missing = incompatible(key, m.capabilities, options.features) ||
+      (limits.variant && incompatible(provider + "/" + target, variant.capabilities, options.features));
     if (missing) {
       reject("Missing " + missing);
       continue;
@@ -132,15 +143,18 @@ export async function candidates(options, access, client, unavailable = null, pa
       reject("Budget reserved");
       continue;
     }
-    if (accounts.every(c => quotaBlocked(c, model) || isModelLockActive(c, model))) {
+    if (accounts.every(c => quotaBlocked(c, model) || isModelLockActive(c, model) ||
+      (limits.variant && (quotaBlocked(c, target) || isModelLockActive(c, target))))) {
       reject("Quota cooldown");
       continue;
     }
-    if (options.background && !accounts.every(c => capacity(c.id, model).state === "available")) {
+    if (options.background && !accounts.every(c => capacity(c.id, model).state === "available" &&
+      (!limits.variant || capacity(c.id, target).state === "available"))) {
       reject("Capacity unavailable");
       continue;
     }
-    const rates = await getPricingForModel(provider, model);
+    const rates = await getPricingForModel(provider, target) ??
+      (limits.variant ? await getPricingForModel(provider, model) : null);
     const price =
       Number.isFinite(rates?.input) && Number.isFinite(rates.output) ? rates.input + rates.output : null;
     const local =
@@ -157,8 +171,11 @@ export async function candidates(options, access, client, unavailable = null, pa
       price,
       local,
       free: price === 0 && isFreeModel(model),
-      capabilities: m.capabilities,
-      context: m.context_length || m.capabilities?.contextWindow,
+      capabilities: limits.variant ? { ...m.capabilities, ...variant.capabilities } : m.capabilities,
+      limits,
+      quotaFamily: m.quotaFamily,
+      upstreamModelId: m.upstreamModelId,
+      context: limits.limit,
     });
   }
   const [catalog, local] = await Promise.all(["auto-aider.json", "auto-benchmarks.json"].map(
@@ -258,7 +275,7 @@ export async function dispatchAuto({
   const operational = request.headers.get("x-hiverouter-strategy") === "operational";
   // Retain only routing constraints, never the input, tool definitions or session ID.
   const constraints = { features, operational, needs, background, sticky: pin?.id ?? null,
-    minContext: contextMarker ? Math.max(1000000, budget) : budget };
+    minContext: requiredContext(budget, contextMarker) };
   const ranked = await candidates(
     { ...constraints, scope: settings.autoScope, policy, role, task, maxPrice: settings.autoMaxPrice },
     access,
@@ -306,7 +323,7 @@ export async function dispatchAuto({
   }
   const maxAttempts = Math.min(attempts.length, canReduce ? 3 : 1);
   const summary = m => ({
-    model: m.id, score: m.score, ranking: m.ranking, samples: m.samples, ms: m.ms, price: m.price,
+    model: m.id, limits: m.limits, score: m.score, ranking: m.ranking, samples: m.samples, ms: m.ms, price: m.price,
   });
   const leaders = new Map();
   for (const m of ranked) {
@@ -354,7 +371,7 @@ export async function dispatchAuto({
       return null;
     }
     decision("try_combo", { reason, excluded: excluded.size });
-    const response = await onEmpty(excluded, decision, continuation, seen);
+    const response = await onEmpty(excluded, decision, continuation, seen, new Map(attempts.map(m => [m.provider + "/" + m.model, m.limits])));
     detail.backup = { reason, status: response?.status, model: response?.headers.get("x-9router-model") };
     saveDecision();
     decision(response ? "combo_result" : "combo_unavailable", { status: response?.status });
@@ -510,7 +527,7 @@ export async function dispatchAuto({
     if (fallbackReason && response.ok) headers.set("x-hiverouter-fallback-reason", fallbackReason);
     headers.set("x-hiverouter-selection", mode);
     headers.set("x-hiverouter-request-id", id);
-    headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + m.model);
+    headers.set("x-9router-model", headers.get("x-9router-model") || m.provider + "/" + (m.limits.variant || m.model));
     if (temporary) {
       await response.body?.cancel().catch(() => {});
       return budgetError(reset, status, headers);

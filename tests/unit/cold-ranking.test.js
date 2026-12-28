@@ -152,3 +152,20 @@ it("uses family evidence only as a hint and promotes exact verified quality", ()
   }
   expect(rankModels(models,[],{policy:"balanced",hints})[0].id).toBe(models[0].id);
 });
+
+it("compares same-provider dotted generations across codenames only in Best", () => {
+  const models = ["engine-7.9-orbit","engine-7.10-wave","engine-7.11-tide"].map(model => ({provider:"x",id:"x/"+model,model}));
+  expect(rankModels(models,[],best).map(m=>m.id)).toEqual(models.map(m=>m.id).reverse());
+  expect(rankModels(models,[],{policy:"fast"}).every(m=>!m.ranking.position)).toBe(true);
+  const other = {...models[2],provider:"y",id:"y/"+models[2].model};
+  expect(rankModels([models[0],other],[],best)[0].ranking.position).toBeNull();
+  const high = {...models[0],capabilities:{qualityTier:"high"}};
+  expect(rankModels([models[2],high],[],best)[0].id).toBe(high.id);
+});
+
+it("does not demote quality for an expired gateway failure", () => {
+  const events = [{model:"a",status:502,at:1,ok:false,ms:50}];
+  const rows = rankModels([{id:"a"},{id:"b"}],events,{policy:"best",now:70000});
+  expect(rows[0].id).toBe("a");
+  expect(rows[0].score).toBe(rows[1].score);
+});

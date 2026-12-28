@@ -7,9 +7,16 @@ export const dynamic = "force-dynamic";
 const VALID_NAME_REGEX = /^[a-zA-Z0-9_.\-]+$/;
 
 // GET /api/combos - Get all combos
-export async function GET() {
+export async function GET(request) {
   try {
     const combos = await getCombos();
+    if (request?.nextUrl?.searchParams.get("context") === "1") {
+      const { comboContext } = await import("@/sse/services/comboContext.js");
+      const { getModelInfo } = await import("@/sse/services/model.js");
+      const members = [...new Set(combos.flatMap(c => c.models || []).filter(id => typeof id === "string" && id.includes("/")))];
+      const { byMember } = await comboContext(members, {}, null, getModelInfo);
+      return NextResponse.json({ combos, windows: Object.fromEntries(byMember) });
+    }
     return NextResponse.json({ combos });
   } catch (error) {
     console.log("Error fetching combos:", error);

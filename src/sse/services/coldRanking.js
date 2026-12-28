@@ -62,16 +62,18 @@ export function requestTask(body, input = taskInput(body)) {
   return "general";
 }
 
-// Only compare adjacent version components within an otherwise identical family.
-// Keep namespace, variant, size and quantization. Ignore release snapshots.
-function generation(id) {
+// Keep namespaces and sizes separate. Ignore release snapshots.
+function generation(id, compareReleases) {
   const name = id.toLowerCase().replace(/[-@](?:20\d{6}|20\d\d-\d\d-\d\d)$/, "");
   const match = /^(.+?(?:[-_.]v?|[a-z]))(\d{1,2})(?:[._-](\d{1,2}))?(?:[._-](\d{1,2}))?($|[-_:].*)$/.exec(
     name,
   );
   if (!match) return;
   return {
-    family: match[1] + "#" + match[5],
+    // Dotted releases can change their codename. Never merge sizes,
+    // numeric snapshots or namespaces, or compare versions across vendors.
+    family: match[1] + "#" + (compareReleases && match[3] && /^-[a-z]+$/.test(match[5]) &&
+      name.startsWith(match[1] + match[2] + ".") ? "" : match[5]),
     version: Number(match[2]) * 10000 + Number(match[3] || 0) * 100 + Number(match[4] || 0),
   };
 }
@@ -94,13 +96,13 @@ function benchmarkFor(benchmarks, task, id, model) {
   return { benchmark: null };
 }
 
-export function coldPriors(pool, task, benchmarks) {
+export function coldPriors(pool, task, benchmarks, policy) {
   const families = new Map();
   const entries = pool.map((m) => {
     const model = m.model || m.id;
-    const gen = generation(model);
+    const gen = generation(m.upstreamModelId || model, policy === "best");
     if (gen) {
-      const key = JSON.stringify([m.provider, gen.family]);
+      const key = JSON.stringify([m.provider, gen.family, m.capabilities?.qualityTier, m.quotaFamily]);
       if (!families.has(key)) families.set(key, new Set());
       gen.group = families.get(key);
       gen.group.add(gen.version);

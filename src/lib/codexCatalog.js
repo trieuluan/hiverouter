@@ -54,6 +54,7 @@ export function parseCatalog(data) {
       .filter(x => typeof x === "string" && x.length > 0);
     models.set(id, {
       id, name: row.display_name || row.displayName || row.name || id,
+      ...(["high", "standard", "light"].includes(row.quality_tier) && { qualityTier: row.quality_tier }),
       ...(typeof row.use_responses_lite === "boolean" && { responsesLite: row.use_responses_lite }),
       ...(Number.isSafeInteger(row.context_window) && row.context_window > 0 && { contextLength: row.context_window }),
       ...(Array.isArray(row.input_modalities) && { isVL: row.input_modalities.includes("image") }),

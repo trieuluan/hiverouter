@@ -15,7 +15,7 @@ export function rankModels(
   events,
   { policy, needs = [], minContext = 0, maxPrice, now = Date.now(), sticky, task = "general", benchmarks, hints },
 ) {
-  const priors = coldPriors(pool, task, benchmarks);
+  const priors = coldPriors(pool, task, benchmarks, policy);
   const stats = new Map();
   for (const e of events) {
     if (["credits_exhausted", "in_flight_budget_exhausted", "router_translation_error", "empty_stream", "stream_interrupted"].includes(e.mode)) continue; // Account availability is tracked separately.
@@ -148,8 +148,7 @@ export function compareRank(a, b) {
     b.ranking.priority - a.ranking.priority ||
     b.score - a.score ||
     (a.ranking.policy === "best" ? b.ranking.evidence - a.ranking.evidence ||
-      Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) ||
-      a.errorRate - b.errorRate : 0);
+      Number(b.ranking.benchmark != null) - Number(a.ranking.benchmark != null) : 0);
 }
 
 // A request-scoped backup keeps two roles on the same policy independent.

@@ -75,7 +75,13 @@ export default function CombosPage() {
   const [activeProviders, setActiveProviders] = useState([]);
   const [comboStrategies, setComboStrategies] = useState({});
   const [capacityAdapter, setCapacityAdapter] = useState(EMPTY_CAPACITY_ADAPTER);
-  const { getCaps } = useModelCaps();
+  const { getCaps: catalogCaps } = useModelCaps();
+  const [windows, setWindows] = useState({});
+  const getCaps = id => {
+    const caps = catalogCaps(id);
+    const limits = windows[id];
+    return limits?.standard ? { ...caps, contextWindow: limits.extended ?? limits.standard, limits } : caps;
+  };
   const [confirmState, setConfirmState] = useState(null);
   const [presetLoading, setPresetLoading] = useState(null); // "cursor" | "claude" | null
   const [selectedIds, setSelectedIds] = useState([]);
@@ -185,7 +191,7 @@ export default function CombosPage() {
   const fetchData = async () => {
     try {
       const [combosRes, providersRes, settingsRes] = await Promise.all([
-        fetch("/api/combos"),
+        fetch("/api/combos?context=1"),
         fetch("/api/providers"),
         fetch("/api/settings"),
       ]);
@@ -194,6 +200,7 @@ export default function CombosPage() {
       const settingsData = settingsRes.ok ? await settingsRes.json() : {};
 
       // Only LLM combos here - webSearch/webFetch combos belong to media-providers/web
+      if (combosRes.ok) setWindows(combosData.windows ?? {});
       if (combosRes.ok) setCombos((combosData.combos || []).filter(c => !c.kind || c.kind === "llm"));
       if (providersRes.ok) {
         setActiveProviders((providersData.connections || []).filter((c) => c.isActive !== false));
@@ -639,7 +646,7 @@ const fmtK = (n) => {
   if (!n) return "?";
   if (n >= 1000000) {
     const m = n / 1000000;
-    return `${Number.isInteger(m) ? m : m.toFixed(1)}M`;
+    return `${Number(m.toFixed(2))}M`;
   }
   return `${Math.round(n / 1000)}k`;
 };
@@ -706,6 +713,9 @@ function ComboCard({ combo, getCaps, comboByName = {}, activeProviders = [], cop
                 combo.models.slice(0, 3).map((model, index) => (
                   <code key={index} className="inline-flex items-center gap-1 rounded bg-black/5 px-1.5 py-0.5 font-mono text-xs text-text-muted dark:bg-white/5">
                     <span>{model}</span>
+                    {getCaps(model)?.limits?.extended && (
+                      <span className="text-primary">ctx {fmtK(getCaps(model).limits.standard)} → {fmtK(getCaps(model).limits.extended)}</span>
+                    )}
                     <CapacityBadges caps={
                       comboByName[model]
                         ? aggregateComboCapabilities(comboByName[model], comboByName, getCaps)
@@ -1382,6 +1392,7 @@ function ComboFormModal({ isOpen, combo, onClose, onSave, activeProviders, kindF
           onDeselect={handleDeselectModel}
           activeProviders={activeProviders}
           modelAliases={modelAliases}
+          autoExtend={!kindFilter || kindFilter === "llm"}
           title="Add Model to Combo"
           kindFilter={kindFilter}
           addedModelValues={models}

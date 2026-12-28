@@ -37,7 +37,14 @@ export default function AutoScope({ scope, onSave, disabled, t, card }) {
     if (!groups.has(provider)) groups.set(provider, new Map());
     return groups.get(provider);
   }
-  for (const item of draft ? (catalog ?? []) : []) group(item.provider).set(item.model, item.available);
+  const extended = new Map();
+  for (const item of draft ? (catalog ?? []) : []) {
+    if (item.extended) extended.set(item.provider + "/" + item.model, item.extended);
+  }
+  for (const item of draft ? (catalog ?? []) : []) {
+    if (item.model.endsWith("[1m]") && extended.has(item.provider + "/" + item.model.slice(0, -4))) continue;
+    group(item.provider).set(item.model, item.available);
+  }
   for (const item of draft ?? []) {
     const models = group(item.provider);
     for (const model of item.models ?? []) if (!models.has(model)) models.set(model, false);
@@ -196,7 +203,11 @@ export default function AutoScope({ scope, onSave, disabled, t, card }) {
                               )
                             }
                           />
-                          <span className="flex-1 break-all font-mono text-xs">{model}</span>
+                          <span className="flex-1 break-all font-mono text-xs">{model}
+                            {extended.has(current.provider + "/" + model) && <span className="block font-sans text-text-muted">
+                              {t("Auto-extend up to", "Tự mở rộng đến")} {extended.get(current.provider + "/" + model).toLocaleString()} tokens
+                            </span>}
+                          </span>
                           <span
                             className={
                               current.entries.get(model)

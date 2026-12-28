@@ -1,3 +1,4 @@
+import { contextVariants, contextWindow as windowOf } from "@/sse/services/contextVariants.js";
 import { policies, allowsComboFallback } from "@/sse/services/autoPolicy.js";
 import { codexCatalog } from "@/lib/codexCatalog";
 import { mergeCatalogs } from "@/shared/utils/mergeCodexCatalogs";
@@ -438,6 +439,8 @@ export async function buildModelsList(kindFilter, options = {}) {
     console.log("Could not fetch providers, returning all models");
   }
 
+  if (options.comboContext && !connections.length) return [];
+
   let combos = [];
   try {
     combos = await getCombos();
@@ -542,6 +545,7 @@ export async function buildModelsList(kindFilter, options = {}) {
     // DB unavailable -> return static models, filtered by per-model kind
     for (const [alias, providerModels] of Object.entries(PROVIDER_MODELS)) {
       const providerId = ALIAS_TO_PROVIDER_ID[alias] || alias;
+      if (options.providers && !options.providers.has(providerId)) continue;
       if (!providerMatchesKinds(providerId, kindFilter)) continue;
       for (const model of providerModels) {
         if (!kindFilter.includes(modelKind(model))) continue;
@@ -573,8 +577,9 @@ export async function buildModelsList(kindFilter, options = {}) {
     }
   } else {
     for (const [providerId, conn] of activeConnectionByProvider.entries()) {
+      if (options.providers && !options.providers.has(providerId)) continue;
       if (!providerMatchesKinds(providerId, kindFilter)) continue;
-      if (options.autoOnly && conn.id === "noauth") continue;
+      if (options.autoOnly && !options.comboContext && conn.id === "noauth") continue;
 
       if (options.localOnly && providerId !== "ollama-local") continue;
       const staticAlias = PROVIDER_ID_TO_ALIAS[providerId] || providerId;
@@ -589,6 +594,7 @@ export async function buildModelsList(kindFilter, options = {}) {
         continue;
       }
       const providerModels = PROVIDER_MODELS[staticAlias] || [];
+      const entries = new Map(providerModels.map(m => [m.id, m]));
       let enabledModels = conn?.providerSpecificData?.enabledModels;
       if (providerId === "azure") {
         const pooledModels = connections.filter((connection) => connection.provider === providerId)
@@ -628,7 +634,7 @@ export async function buildModelsList(kindFilter, options = {}) {
         rawModelIds = [...codexMetadata.keys()];
       }
 
-      if (isCompatibleProvider && rawModelIds.length === 0 && !skipDynamicFetch) {
+      if (isCompatibleProvider && rawModelIds.length === 0 && !skipDynamicFetch && !options.comboContext) {
         const account = selectCatalogAccount(connections.filter((c) =>
           c.provider === providerId && c.apiKey && c.providerSpecificData?.baseUrl
         ));
@@ -640,7 +646,7 @@ export async function buildModelsList(kindFilter, options = {}) {
       // whatever rawModelIds already holds.
       // The scheduler owns initial discovery and retries for active accounts.
       const scheduled = globalThis.__routerModelSync && supportsLiveCatalog(conn);
-      const liveResolver = scheduled ? null : LIVE_MODEL_RESOLVERS[providerId];
+      const liveResolver = scheduled || options.comboContext ? null : LIVE_MODEL_RESOLVERS[providerId];
       const saved = providerId === "codex" ? null : savedModels[providerId];
       if ((saved?.length || liveResolver) && !hasExplicitEnabledModels) {
         try {
@@ -761,8 +767,10 @@ export async function buildModelsList(kindFilter, options = {}) {
           } : caps;
         }
         const meta = codexMetadata.get(modelId);
-        if (options.autoOnly) {
-          const entry = providerModels.find(item => item.id === modelId);
+        const entry = entries.get(modelId);
+        const qualityTier = meta?.qualityTier ?? liveModel?.qualityTier ?? liveModel?.quality_tier ?? entry?.qualityTier;
+        if (["high", "standard", "light"].includes(qualityTier)) model.capabilities = { ...model.capabilities, qualityTier };
+        if (options.autoOnly || modelId.endsWith("[1m]")) {
           model.upstreamModelId = meta?.upstreamModelId || liveModel?.upstreamModelId || entry?.upstreamModelId;
           model.quotaFamily = meta?.quotaFamily || liveModel?.quotaFamily || entry?.quotaFamily;
         }
@@ -831,6 +839,24 @@ export async function buildModelsList(kindFilter, options = {}) {
     dedupedModels.push(model);
   }
 
+  if (!options.autoOnly) {
+    const variants = contextVariants(dedupedModels);
+    const windows = new Map(dedupedModels.filter(m => m.owned_by !== "combo")
+      .map(m => [m.id, windowOf(variants.get(m.id) ?? m)]));
+    for (const row of dedupedModels) {
+      if (row.owned_by === "combo" && row.capabilities) {
+        const caps = aggregateComboCapabilities(comboByName[row.id], comboByName, id => {
+          const fallback = comboSeatCapabilities(id);
+          return windows.get(id) ? { ...fallback, contextWindow: windows.get(id) } : fallback;
+        });
+        if (caps?.contextWindow) row.context_length = row.capabilities.contextWindow = caps.contextWindow;
+      }
+      if (row.id.endsWith("[1m]")) {
+        delete row.upstreamModelId;
+        delete row.quotaFamily;
+      }
+    }
+  }
   return dedupedModels;
 }
 

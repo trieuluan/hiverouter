@@ -1,5 +1,6 @@
 import { continuityReason, hasHostedTools } from "../services/continuity.js";
 import { budgetReset, isExhausted, rejectedFeature } from "open-sse/services/creditRecovery.js";
+import { isModelLockActive } from "open-sse/services/accountFallback.js";
 import { budgetUntil, pauseProvider, quotaKey, quotaBlocked, quotaReset } from "../services/autoQuota.js";
 import { autoPolicy, autoRoute } from "../services/autoPolicy.js";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -147,7 +148,7 @@ export async function handleChat(request, clientRawRequest = null) {
   const bypassResponse = handleBypassRequest(body, modelStr, userAgent, !!settings.ccFilterNaming);
   if (bypassResponse) return bypassResponse.response || bypassResponse;
 
-  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId };
+  const context = { clientRawRequest, request, apiKey, settings, keyAccess, sessionId, contextMarker };
   const comboModels = await getComboModels(modelStr);
   const policy = autoPolicy(modelStr);
   if (policy && !comboModels) {
@@ -157,7 +158,7 @@ export async function handleChat(request, clientRawRequest = null) {
         return errorResponse(HTTP_STATUS.NOT_FOUND, "Auto routing is disabled");
       }
       const { dispatchAuto } = await import("../services/autoRouting.js");
-      const onEmpty = async (excluded, decision, continuation, eligible) => {
+      const onEmpty = async (excluded, decision, continuation, eligible, contextLimits) => {
         const members = await getComboModels(fallback);
         const blocked = !members?.length ? "missing_or_empty"
           : (await enforceKeyAccess(keyAccess, fallback)) ? "access_denied"
@@ -166,7 +167,7 @@ export async function handleChat(request, clientRawRequest = null) {
           decision("skip_combo", { blocked });
           return null;
         }
-        const response = await handleChatCombo({ ...structuredClone(body), model: fallback }, fallback, members, { ...context, excluded, continuation, eligible });
+        const response = await handleChatCombo({ ...structuredClone(body), model: fallback }, fallback, members, { ...context, excluded, continuation, eligible, contextLimits });
         if (!response) return null;
         const headers = new Headers(response.headers);
         headers.set("x-hiverouter-fallback", fallback);
@@ -234,6 +235,16 @@ async function handleChatCombo(body, modelStr, comboModels, context) {
   }
   if (!members.length) return errorResponse(HTTP_STATUS.BAD_REQUEST, "No reachable combo members");
 
+  if (!context.excluded) {
+    const { comboContext } = await import("../services/comboContext.js");
+    const plan = await comboContext(members, body, keyAccess, getModelInfo, context.contextMarker);
+    if (!plan.members.length) return errorResponse(422, "No combo member supports the requested context");
+    if (context.pinned && plan.members.length !== members.length) {
+      return errorResponse(409, "Cannot switch combo members during a protected continuation");
+    }
+    members = plan.members;
+    context = { ...context, contextLimits: plan.limits };
+  }
   const comboCfg = settings.comboStrategies?.[modelStr] || {};
   const comboStrategy = comboCfg.fallbackStrategy || settings.comboStrategy || "fallback";
   const required = detectRequiredCapabilities(body);
@@ -332,13 +343,16 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Invalid model format");
   }
 
-  const { provider, model } = modelInfo;
-  if ((context.eligible && !context.eligible.has(provider + "/" + model)) || (context.excluded && budgetUntil(provider)) || context.excluded?.has(provider + "/" + model) || ((resolved || context.excluded) && request?.signal?.aborted)) {
+  const { provider, model: logicalModel } = modelInfo;
+  const routeKey = provider + "/" + logicalModel;
+  const limits = resolved?.limits ?? context.contextLimits?.get(routeKey);
+  const model = limits?.variant || logicalModel;
+  if ((context.eligible && !context.eligible.has(routeKey)) || (context.excluded && budgetUntil(provider)) || context.excluded?.has(routeKey) || ((resolved || context.excluded) && request?.signal?.aborted)) {
     return errorResponse(503, "Route unavailable");
   }
 
   // Share canonical attempts across aliases and nested backup combos.
-  context.excluded?.add(provider + "/" + model);
+  context.excluded?.add(routeKey);
 
   // Routing shown in the unified "▶" line (client model → provider/model)
 
@@ -356,10 +370,12 @@ async function handleSingleModelChat(body, modelStr, context, requestedModel = n
       .map(c => codexCatalog(c)));
   }
   const excludeConnectionIds = new Set();
-  if (resolved || context.excluded) {
+  if (resolved || context.excluded || limits?.variant) {
     const accounts = await getProviderConnections({ provider, isActive: true });
     for (const account of accounts) {
-      if (quotaBlocked(account, model)) excludeConnectionIds.add(account.id);
+      if (quotaBlocked(account, model) || (limits?.variant && (quotaBlocked(account, logicalModel) || isModelLockActive(account, logicalModel)))) {
+        excludeConnectionIds.add(account.id);
+      }
     }
   }
   let lastError = null;

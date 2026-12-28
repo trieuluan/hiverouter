@@ -60,6 +60,17 @@ export async function GET(request) {
   let previous;
   let eligible = 0;
   let rank = 0;
+  // Observed input is a lower bound, never a grant to exceed a catalog limit.
+  const observed = new Map();
+  if (!caller && !client && ranked.length) {
+    try {
+      for (const row of db.all(`SELECT provider, model, MAX(promptTokens) AS tokens FROM
+        (SELECT provider, model, promptTokens FROM usageHistory WHERE status='ok' ORDER BY id DESC LIMIT 2000)
+        GROUP BY provider, model`)) {
+        observed.set(row.provider + "/" + row.model, row.tokens);
+      }
+    } catch { /* history is optional on a new installation */ }
+  }
   const rows = ranked.map(m => {
     const key = m.backend ?? JSON.stringify([m.provider, m.model]);
     let reason = m.reason;
@@ -74,11 +85,15 @@ export async function GET(request) {
       if (!previous || compareRank(previous, m)) rank = eligible;
       previous = m;
     }
-    return { ...m, reason, rank: reason ? null : rank };
+    const observedInput = observed.get(m.provider + "/" + (m.limits?.variant || m.model));
+    return { ...m, observedInput, reason, rank: reason ? null : rank };
   });
   // Only the administrator can see configured IDs absent from the authorized pool.
   if (!caller && !missing && !unavailable) {
     const present = new Set(rows.map(m => JSON.stringify([m.provider, m.model])));
+    for (const m of rows) {
+      if (m.limits?.extended) present.add(JSON.stringify([m.provider, m.model + "[1m]"]));
+    }
     for (const { provider, models } of settings.autoScope ?? []) {
       for (const model of models ?? []) {
         const key = JSON.stringify([provider, model]);
@@ -94,9 +109,11 @@ export async function GET(request) {
     decision: saved ? { at: saved.at, ...detail } : null,
     runtime, used, missing: Boolean(missing),
     task,
-    rows: rows.map(({ id, rank, samples, ms, price, reason, quality, ranking }) => ({
+    rows: rows.map(({ id, rank, limits, observedInput, samples, ms, price, reason, quality, ranking }) => ({
       id,
       rank,
+      limits,
+      observedInput,
       samples,
       ms,
       price,

@@ -277,7 +277,7 @@ export default function AutoRouting() {
       r.benchmark != null && r.benchmarkSource + " · " + r.benchmarkTask + " " + (100 * r.benchmark).toFixed(1) + "%",
       r.benchmark == null && r.position &&
         (r.position === r.count
-          ? t("Newest in family", "Mới nhất cùng dòng")
+          ? t("Newest comparable release", "Mới nhất trong nhóm so sánh")
           : r.count - r.position + " " + t("newer versions", "phiên bản mới hơn")),
       r.tools && t("Tool support", "Có công cụ"),
       r.reasoning && t("Reasoning", "Suy luận"),
@@ -323,7 +323,7 @@ export default function AutoRouting() {
           <p>
             {t("Ranking score", "Điểm xếp hạng")} {(r.score - (r.points.session || 0)).toFixed(3)} ·{" "}
             {data.policy === "best"
-              ? t("Ties use evidence, then reliability", "Bằng điểm thì xét bằng chứng, sau đó đến độ tin cậy")
+              ? t("Ties use verified evidence and benchmarks", "Bằng điểm thì xét đánh giá đã xác minh và benchmark")
               : data.policy === "fast" ? t("Latency and errors", "Độ trễ và tỷ lệ lỗi") : t("Price included", "Đã tính chi phí")}
           </p>
           <p>{t("Final tie-break by model ID.", "Cuối cùng xếp theo mã model nếu vẫn bằng điểm.")}</p>
@@ -362,7 +362,7 @@ export default function AutoRouting() {
         </p>)}
         {d.attempts.map(m => (
           <div key={m.model} className="border-t border-border pt-2">
-            <span className="font-mono">{m.model}</span> · {modes[m.mode] ?? m.mode} · HTTP {m.status}
+            <span className="font-mono">{m.model}</span>{m.limits?.variant && t(" · Extended context", " · Ngữ cảnh mở rộng")} · {modes[m.mode] ?? m.mode} · HTTP {m.status}
             {m.ranking?.tier && <p className={muted}>
               {m.downgraded && t("Lower tier after fallback · ", "Hạ phân khúc sau khi chuyển dự phòng · ")}{tierLabel(m.ranking)}
             </p>}
@@ -749,6 +749,14 @@ export default function AutoRouting() {
                       <td className="pl-3">{m.rank ?? "—"}</td>
                       <td className="p-3 break-all font-mono">
                         {m.id}
+                        {m.limits?.standard && (
+                          <div className={muted + " font-sans mt-1"}>
+                            {t("Catalog", "Danh mục")} {m.limits.standard.toLocaleString()}
+                            {m.limits.extended && <> · {t("Extended", "Mở rộng")} {m.limits.extended.toLocaleString()}</>}
+                            {m.limits.variant && <strong className="text-primary"> · {t("Using extended", "Dùng mở rộng")}</strong>}
+                            {m.observedInput > 0 && <> · {t("Largest recent input", "Đầu vào lớn nhất gần đây")} {m.observedInput.toLocaleString()}</>}
+                          </div>
+                        )}
                         {statusBadge(m)}
                         {explanation(m)}
                         <div className={"md:hidden " + muted}>
