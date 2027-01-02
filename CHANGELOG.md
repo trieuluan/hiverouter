@@ -1,3 +1,9 @@
+# v0.6.29 (2027-01-02)
+
+- Show verified pass rates separately from request counts and model estimates in Auto Routing.
+- Explain each model's eligibility, session continuity and exclusion reasons in a searchable, responsive table.
+- Accept scoped, revisioned observations from HiveDeck without changing model selection, cooldowns or fallback.
+
 # v0.6.28 (2026-12-29)
 
 - Choose a model once in Combo or Auto Routing. Switch to its declared extended context when needed and allowed.
