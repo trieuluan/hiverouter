@@ -1,6 +1,7 @@
 "use client";
+import ModelRanking from "./ModelRanking";
 import AutoScope from "./AutoScope";
-import { useState, useEffect, useLayoutEffect, useRef } from "react";
+import { useState, useEffect } from "react";
 import { getPreferredLocale } from "@/i18n/preference";
 import { onLocaleChange } from "@/i18n/runtime";
 import { tasks } from "@/sse/services/coldRanking";
@@ -35,7 +36,6 @@ function Spinner() {
 export default function AutoRouting() {
   const [deck, setDeck] = useState(null);
   const [locale, setLocale] = useState("en");
-  const [search, setSearch] = useState("");
   const [copied, setCopied] = useState("");
   const [limit, setLimit] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -70,9 +70,6 @@ export default function AutoRouting() {
   const [saving, setSaving] = useState(null);
   const busy = saving !== null;
   const policy = loading || !data ? request.policy : data.policy;
-  const viewport = useRef(null);
-  const scrollTop = useRef(0);
-
   const task = loading || !data ? request.task : data.task;
   function refresh(next = policy, nextTask = task) {
     setError("");
@@ -93,9 +90,6 @@ export default function AutoRouting() {
       .then((json) => {
         if (ctl.signal.aborted) return;
         if (!Array.isArray(json.rows)) throw Error();
-        // Keep the last visible offset even across a policy with no candidates.
-        const list = viewport.current;
-        if (list && list.scrollHeight > list.clientHeight) scrollTop.current = list.scrollTop;
         setError("");
         setData({ ...json, policy: request.policy });
       })
@@ -115,10 +109,6 @@ export default function AutoRouting() {
     load().finally(poll);
     return () => { clearTimeout(timer); ctl.abort(); };
   }, [request, client, role]);
-
-  useLayoutEffect(() => {
-    if (viewport.current) viewport.current.scrollTop = scrollTop.current;
-  }, [data?.rows]);
 
   async function save(key, value) {
     if (busy || loading || data[key] === value) return;
@@ -149,10 +139,6 @@ export default function AutoRouting() {
     }
   }
   const enabled = data?.autoRouting;
-  const [showExcluded, setShowExcluded] = useState(false);
-  const selected = data?.rows.find((m) => m.id === data.used);
-  const query = search.trim().toLowerCase();
-  const rows = data?.rows.filter((m) => (showExcluded || !m.reason) && m.id.toLowerCase().includes(query));
   const labels = vi
     ? ["Cân bằng", "Nhanh", "Tiết kiệm", "Tốt nhất", "Miễn phí", "Cục bộ"]
     : ["Balanced", "Fast", "Economy", "Best", "Free", "Local"];
@@ -207,6 +193,7 @@ export default function AutoRouting() {
           "Failed this request": "Đã lỗi ở lượt này",
           "Duplicate route": "Trùng tuyến",
           "Context limit": "Vượt giới hạn ngữ cảnh",
+          "Missing search": "Không hỗ trợ tìm kiếm",
           "Missing vision": "Không hỗ trợ ảnh",
           "Missing systemRole": "Không hỗ trợ vai trò system",
           "Missing developerRole": "Không hỗ trợ vai trò developer",
@@ -217,24 +204,6 @@ export default function AutoRouting() {
           "Missing tools": "Không hỗ trợ công cụ",
         }[value] || value
       : value;
-  function statusBadge(m) {
-    const r = m.ranking;
-    if (!r?.state) return null;
-    const [label, color] = {
-      proven: [t("Proven", "Đã chứng minh"), "text-emerald-500"],
-      exploring: [t("Exploring", "Đang khám phá"), "text-sky-500"],
-      insufficient: [t("Insufficient data", "Chưa đủ dữ liệu"), "text-text-muted"],
-      recheck: [t("Reassessing", "Đánh giá lại"), "text-amber-500"],
-      excluded: [t("Excluded", "Tạm loại"), "text-red-500"],
-    }[r.state];
-    return (
-      <div className="mt-1 flex flex-wrap items-center gap-x-2 font-sans text-xs">
-        <span className={color}>{label}</span>
-        <span className={muted}>{r.verified} {t("verified", "đã xác minh")}</span>
-      </div>
-    );
-  }
-
   function explorationInput(key, label) {
     return (
       <label className="flex items-center justify-between gap-2 text-xs">
@@ -269,7 +238,7 @@ export default function AutoRouting() {
 
   function explanation(m) {
     const r = m.ranking;
-    if (!r || m.reason) return null;
+    if (!r?.points) return null;
     const signals = [
       data.policy !== "fast" && tierLabel(r),
       data.policy === "fast" && m.ms == null && t("No successful sample", "Chưa có mẫu thành công"),
@@ -342,11 +311,8 @@ export default function AutoRouting() {
       recheck: t("Reassessment", "Đánh giá lại"),
     };
     return (
-      <section className={card + " p-4 space-y-2 text-sm break-words"}>
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-medium">{t("Last Auto decision", "Lần chọn Auto gần nhất")}</h2>
-          <span className={muted}>auto/{data.policy} · {d.role || "—"} · {d.task} · {new Date(d.at).toLocaleString()}</span>
-        </div>
+      <details className="text-xs border-t border-border pt-2 space-y-2 [overflow-wrap:anywhere]">
+        <summary className="cursor-pointer text-text-muted hover:text-primary">{t("Request details and fallback history", "Chi tiết yêu cầu và lịch sử dự phòng")}</summary>
         {data.policy === "best" && <p className={muted}>
           {t("Best ranks by quality. Price and latency do not affect the score. Active sessions can keep their model.",
             "Best xếp theo chất lượng. Giá và độ trễ không tính vào điểm. Phiên đang dùng tool có thể giữ model cũ.")}
@@ -379,9 +345,6 @@ export default function AutoRouting() {
               })[m.reason] ?? m.reason}
               {m.retryAt && <> · {t("Retry after", "Thử lại sau")} {new Date(m.retryAt).toLocaleTimeString()}</>}
             </p>}
-            <p className={muted}>{t("Score", "Điểm")} {(m.score - (m.ranking?.points?.session || 0)).toFixed(3)} · {m.ranking.verified} {t("verified", "đã xác minh")}
-              {m.ranking.verified === 0 && m.ranking.benchmark == null && t(" · Estimated from capabilities and version", " · Ước tính từ khả năng và phiên bản")}
-            </p>
             {explanation(m)}
           </div>
         ))}
@@ -399,13 +362,12 @@ export default function AutoRouting() {
         {d.backup && <p>{t("Backup combo", "Combo dự phòng")} · {d.backup.model} · {({in_flight_budget_exhausted:t("Budget reserved", "Ngân sách tạm giữ"),credits_exhausted: t("Out of credits or quota", "Hết credit hoặc quota"), payment_required: t("Credit limit", "Thiếu credit"), no_eligible_model: t("No eligible model", "Không còn model phù hợp"), attempts_exhausted: t("Attempts exhausted", "Đã hết lượt thử")})[d.backup.reason] ?? d.backup.reason} · {d.backup.status ?? "—"}</p>}
         <details className={muted}>
           <summary className="cursor-pointer">{t("Top candidates and exclusions", "Các ứng viên dẫn đầu và lý do loại")}</summary>
-          {d.alternatives.map(m => <p key={m.model}>{m.model} · {(m.score - (m.ranking?.points?.session || 0)).toFixed(3)}</p>)}
+          {d.alternatives.map(m => <p key={m.model}>{m.model} · {tierLabel(m.ranking)}</p>)}
           {Object.entries(d.excluded).map(([label, count]) => <p key={label}>{reason(label)} · {count}</p>)}
         </details>
-      </section>
+      </details>
     );
   }
-  const quality = (m) => (m.quality == null ? "—" : Math.round(m.quality * 100) + "%");
   const latency = (m) => (m.ms == null ? "—" : m.ms + " ms");
   return (
     <div className="space-y-3 text-sm text-text-main min-w-0 pb-6">
@@ -423,7 +385,7 @@ export default function AutoRouting() {
             </span>
           )}
         </div>
-        <div className="flex items-center gap-4">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             className={button + " inline-flex items-center gap-1.5"}
             aria-busy={loading}
@@ -438,12 +400,6 @@ export default function AutoRouting() {
           {data && toggle("autoRouting", t("Auto routing", "Định tuyến tự động"))}
         </div>
       </div>
-      <p className={muted}>
-        {t(
-          "Only auto/* requests use Auto. Existing combos and direct models stay unchanged.",
-          "Auto chỉ xử lý yêu cầu auto/*. Các combo và model chỉ định trực tiếp vẫn giữ nguyên.",
-        )}
-      </p>
       {error && (
         <div
           role="alert"
@@ -467,43 +423,7 @@ export default function AutoRouting() {
       )}
       {data && (
         <>
-          <div className={card + " flex flex-wrap items-center gap-3 px-4 py-3"}>
-            <strong className={"text-xs " + (enabled ? "text-primary" : "text-text-muted")}>
-              <StableText active={enabled ? 0 : 1}>
-                {[t("Ready", "Sẵn sàng"), t("Preview only", "Chỉ xem trước")]}
-              </StableText>
-            </strong>
-            <span className="flex-1 min-w-40 text-xs">
-              {deck && (
-                <b>
-                  {deck.count}/4 {t("roles assigned to Auto.", "vai trò gán Auto.")}
-                </b>
-              )}
-              <StableText active={deck?.count && !enabled ? 1 : 0}>
-                {[
-                  t(
-                    "Previewing a policy sends no probes and changes no assignments.",
-                    "Xem trước không gửi yêu cầu thử hay đổi tuyến của agent.",
-                  ),
-                  t(
-                    "Reassign these roles before running agents.",
-                    "Hãy đổi lại combo cho các vai trò này trước khi chạy agent.",
-                  ),
-                ]}
-              </StableText>
-            </span>
-            {deck && (
-              <button
-                className="bg-primary text-white px-3 py-2 rounded-lg"
-                onClick={() => window.parent.postMessage({ type: "hiverouter:roles" }, deck.origin)}
-              >
-                {t("Assign roles", "Định tuyến")}
-              </button>
-            )}
-          </div>
-          <AutoScope t={t} card={card} scope={data.autoScope} disabled={busy || loading}
-            onSave={value => save("autoScope", value)} />
-          <div className="flex flex-wrap gap-2 items-center justify-between">
+          <div className="flex flex-wrap gap-x-4 gap-y-3 items-center justify-between">
             <div
               role="group"
               aria-label={t("Preview policy", "Chính sách xem trước")}
@@ -528,11 +448,31 @@ export default function AutoRouting() {
                 </button>
               ))}
             </div>
+              <button
+                className={button + " text-xs"}
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(route);
+                    setCopied(route);
+                  } catch {
+                    setCopied("error");
+                  }
+                }}
+              >
+                <code>{route}</code> ·{" "}
+                {copied === route
+                  ? t("Copied", "Đã chép")
+                  : copied === "error"
+                    ? t("Copy failed", "Không chép được")
+                    : t("Copy", "Sao chép")}
+              </button>
+          </div>
+          <div className="flex flex-wrap gap-x-4 gap-y-2 items-center">
             <label className={muted + " flex gap-2 items-center"}>
               API key
-              <select className={button + " bg-surface text-text max-w-56"} value={client}
+              <select className={button + " bg-surface text-text max-w-44"} value={client}
                 disabled={busy || loading} onChange={e => { setClient(e.target.value); refresh(); }}>
-                <option value="*">{t("All keys and unkeyed", "Tất cả lượt gọi")}</option>
+                <option value="*">{t("All keys and unkeyed", "Tất cả key")}</option>
                 <option value="">{t("Unkeyed", "Không có key")}</option>
                 {data.keys?.map(k => <option key={k.id} value={k.id}>{k.name} · {k.id.slice(-6)}</option>)}
               </select>
@@ -548,7 +488,7 @@ export default function AutoRouting() {
               </select>
             </label>
             <label className={muted + " flex gap-2 items-center"}>
-              {t("Ranking scope", "Phạm vi xếp hạng")}
+              {t("Task", "Tác vụ")}
               <select
                 className={button + " bg-surface text-text"}
                 value={task}
@@ -568,60 +508,15 @@ export default function AutoRouting() {
               </select>
             </label>
           </div>
-          <div aria-busy={loading} className={card + " p-4 space-y-2"}>
-            <div className="flex items-center justify-between gap-2">
-              <span className={muted}>{t("Predicted model", "Model dự kiến")}</span>
-              <button
-                className={button + " text-xs"}
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(route);
-                    setCopied(route);
-                  } catch {
-                    setCopied("error");
-                  }
-                }}
-              >
-                <code>{route}</code> ·{" "}
-                {copied === route
-                  ? t("Copied", "Đã chép")
-                  : copied === "error"
-                    ? t("Copy failed", "Không chép được")
-                    : t("Copy", "Sao chép")}
-              </button>
+          <section className={card + " p-4 space-y-2"}>
+            <div className="flex flex-wrap gap-2 items-center justify-between">
+              <h2 className="font-semibold">{data.runtime ? t("Latest decision", "Quyết định gần nhất") : t("Preview only", "Chỉ mô phỏng")}</h2>
+              {data.runtime && data.decision && <p className="text-xs text-text-muted">{data.decision.role} · {data.decision.task} · {new Date(data.decision.at).toLocaleString(vi ? "vi-VN" : "en-US")}</p>}
             </div>
-            <div className="grid gap-1 lg:grid-cols-[minmax(0,1fr)_auto] lg:items-center">
-              <strong title={data.used ?? undefined} className="font-mono truncate">
-                {data.used ? t("Last successful route", "Tuyến thành công gần nhất") + " · " + data.used
-                  : data.missing ? t("Waiting for routing data", "Chờ dữ liệu định tuyến")
-                  : !data.rows.some(m => !m.reason) ? t("No eligible model", "Không có model phù hợp")
-                  : data.runtime ? t("Available alternatives", "Các model có thể thay thế")
-                  : t("Simulation only", "Chỉ mô phỏng")}
-              </strong>
-              <span className={muted + " truncate min-h-4"}>
-                {selected && (
-                  <>
-                    {latency(selected)} · {t("Quality", "Chất lượng")} {quality(selected)} ·{" "}
-                    {price(selected.price)} · {selected.samples} {t("samples", "mẫu")}
-                  </>
-                )}
-              </span>
-            </div>
-            <p className={muted}>
-              <StableText active={allowsComboFallback(data.policy, data.autoMaxPrice) ? 0 : 1}>
-                {[
-                  t(
-                    "A backup combo can only use eligible models in your Auto selection.",
-                    "Combo dự phòng chỉ dùng model đủ điều kiện trong phạm vi Auto đã chọn.",
-                  ),
-                  t(
-                    "The policy or price cap blocks combo fallback.",
-                    "Chính sách này hoặc trần giá đang chặn chuyển sang combo dự phòng.",
-                  ),
-                ]}
-              </StableText>
-            </p>
-          </div>
+            <Decision data={data} t={t} />
+            {data.runtime && data.decision && lastDecision(data.decision)}
+          </section>
+          <ModelRanking key={[client,role,policy,task].join("/")} data={data} t={t} reason={reason} price={price} latency={latency} explanation={explanation} loading={loading} />
           <details className={card + " p-3"}>
             <summary className="cursor-pointer">
               {t("Settings", "Cài đặt")}{" "}
@@ -645,7 +540,10 @@ export default function AutoRouting() {
                 "autoFeedback",
                 t("Accept verified feedback from API keys", "Nhận phản hồi đã xác minh từ API key"),
               )}
-              <p className={muted}>{t("Samples count calls across tasks. Quality uses verified outcomes for the preview task. Routing learns separately per key and role.", "Mẫu đếm lượt gọi của mọi tác vụ. Chất lượng dựa trên kết quả đã xác minh cho tác vụ xem trước. Router học riêng theo key và vai trò.")}</p>
+              <p className={muted}>{t("Calls span tasks. Verified results are grouped by key, role and task. HiveDeck reports verified checks and approvals for connected projects.", "Lượt gọi gồm mọi tác vụ. Kết quả xác minh được tách theo key, vai trò và tác vụ. HiveDeck gửi kết quả kiểm tra và phê duyệt cho dự án đã kết nối.")}</p>
+              <p className={muted}>{allowsComboFallback(data.policy, data.autoMaxPrice)
+                ? t("Backups must be eligible in the selected pool.", "Dự phòng chỉ dùng model đủ điều kiện trong phạm vi đã chọn.")
+                : t("Policy or price cap blocks combo fallback.", "Chính sách hoặc trần giá đang chặn combo dự phòng.")}</p>
               <form
                 className="flex flex-wrap gap-3 items-center"
                 onSubmit={(e) => {
@@ -686,108 +584,72 @@ export default function AutoRouting() {
               </form>
             </div>
           </details>
-          {lastDecision(data.decision)}
-          <section aria-busy={loading} className={card + " overflow-hidden"}>
-            <div className="flex flex-wrap items-center justify-between gap-3 p-3">
-              <h2 className="font-medium">
-                {data.runtime ? t("Ranking for latest request", "Xếp hạng theo yêu cầu gần nhất") : t("Simulation by task", "Mô phỏng theo tác vụ")}{" "}
-                <span className={muted}>
-                  {data.rows.filter((m) => !m.reason).length}/{data.rows.length}{" "}
-                  {t("eligible", "đủ điều kiện")} · {t("Equal scores and tie-breaks share a rank. Session continuity adds no points.", "Đồng hạng khi các tiêu chí bằng nhau. Giữ phiên không cộng điểm.")}
-                </span>
-              </h2>
-              {data.rows.some(m => m.reason) && (
-                <label className={muted + " flex items-center gap-2"}>
-                  <input type="checkbox" checked={showExcluded} onChange={e => setShowExcluded(e.target.checked)} />
-                  {t("Show excluded models", "Hiện model bị loại")}
-                </label>
+          <div className={card + " flex flex-wrap items-center gap-3 px-4 py-3"}>
+            <strong className={"text-xs " + (enabled ? "text-primary" : "text-text-muted")}>
+              <StableText active={enabled ? 0 : 1}>
+                {[t("Ready", "Sẵn sàng"), t("Preview only", "Chỉ xem trước")]}
+              </StableText>
+            </strong>
+            <span className="flex-1 min-w-40 text-xs">
+              {deck && (
+                <b>
+                  {deck.count}/4 {t("roles assigned to Auto.", "vai trò gán Auto.")}
+                </b>
               )}
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => {
-                  scrollTop.current = 0;
-                  viewport.current.scrollTop = 0;
-                  setSearch(e.target.value);
-                }}
-                className={button + " w-full sm:w-60"}
-                aria-label={t("Search models", "Tìm model")}
-                placeholder={t("Search model or provider", "Tìm model hoặc provider")}
-              />
-            </div>
-            <div
-              ref={viewport}
-              className="overflow-auto h-[55vh] [overflow-anchor:none] [scrollbar-gutter:stable]"
-            >
-              <table className="w-full text-left text-xs tabular-nums">
-                <thead className="sticky top-0 bg-surface text-text-muted">
-                  <tr>
-                    {[
-                      "#",
-                      "Model",
-                      t("Response", "Phản hồi"),
-                      t("Quality", "Chất lượng"),
-                      t("Samples", "Mẫu"),
-                      "$ / 1M in + 1M out",
-                      t("Status", "Trạng thái"),
-                    ].map((h, i) => (
-                      <th
-                        key={h}
-                        className={"p-3 font-medium " + (i >= 2 && i <= 5 ? "hidden md:table-cell" : "")}
-                      >
-                        {h}
-                      </th>
-                    ))}
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((m) => (
-                    <tr
-                      key={m.id}
-                      className="border-t border-border"
-                    >
-                      <td className="pl-3">{m.rank ?? "—"}</td>
-                      <td className="p-3 break-all font-mono">
-                        {m.id}
-                        {m.limits?.standard && (
-                          <div className={muted + " font-sans mt-1"}>
-                            {t("Catalog", "Danh mục")} {m.limits.standard.toLocaleString()}
-                            {m.limits.extended && <> · {t("Extended", "Mở rộng")} {m.limits.extended.toLocaleString()}</>}
-                            {m.limits.variant && <strong className="text-primary"> · {t("Using extended", "Dùng mở rộng")}</strong>}
-                            {m.observedInput > 0 && <> · {t("Largest recent input", "Đầu vào lớn nhất gần đây")} {m.observedInput.toLocaleString()}</>}
-                          </div>
-                        )}
-                        {statusBadge(m)}
-                        {explanation(m)}
-                        <div className={"md:hidden " + muted}>
-                          {latency(m)} · {quality(m)} · {price(m.price)}
-                        </div>
-                      </td>
-                      {[latency(m), quality(m), m.samples, price(m.price)].map((x, j) => (
-                        <td key={j} className="hidden md:table-cell p-3">
-                          {x}
-                        </td>
-                      ))}
-                      <td
-                        className={
-                          "p-3 " +
-                          (m.reason
-                              ? "text-text-muted"
-                              : "text-emerald-500")
-                        }
-                      >
-                        {reason(m.reason) ||
-                          t("Eligible", "Đủ điều kiện")}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              {!rows.length && <p className="p-4">{data.missing ? t("No current routing data. Check access or wait for a new Auto request.", "Chưa có dữ liệu định tuyến phù hợp. Kiểm tra quyền truy cập hoặc chờ lượt Auto mới.") : t("No matching models", "Không tìm thấy model")}</p>}
-            </div>
-          </section>
+              <StableText active={deck?.count && !enabled ? 1 : 0}>
+                {[
+                  t(
+                    "Previewing a policy sends no probes and changes no assignments.",
+                    "Xem trước không gửi yêu cầu thử hay đổi tuyến của agent.",
+                  ),
+                  t(
+                    "Reassign these roles before running agents.",
+                    "Hãy đổi lại combo cho các vai trò này trước khi chạy agent.",
+                  ),
+                ]}
+              </StableText>
+            </span>
+            {deck && (
+              <button
+                className="bg-primary text-white px-3 py-2 rounded-lg"
+                onClick={() => window.parent.postMessage({ type: "hiverouter:roles" }, deck.origin)}
+              >
+                {t("Assign roles", "Định tuyến")}
+              </button>
+            )}
+          </div>
+          <AutoScope t={t} card={card} scope={data.autoScope} disabled={busy || loading}
+            onSave={value => save("autoScope", value)} />
         </>
       )}
     </div>
   );
+}
+
+function Decision({ data, t }) {
+  const d = data.runtime ? data.decision : null;
+  const last = d?.backup ?? d?.attempts?.at(-1);
+  const model = data.runtime ? data.used : data.rows.find(m => !m.reason)?.id;
+  const held = d?.guard && d.guard !== "completed_tool";
+  const message = !data.runtime && !model ? t("No eligible model for this simulation.", "Không có model phù hợp với mô phỏng này.")
+    : !data.runtime ? t("Estimated first choice. No request was sent.", "Dự kiến cho tác vụ đã chọn. Không gửi yêu cầu thử.")
+    : !d || data.missing ? t("Waiting for a matching Auto request.", "Đang chờ yêu cầu Auto phù hợp.")
+    : !model ? t("No successful route. Inspect the request details.", "Chưa có tuyến thành công. Xem chi tiết yêu cầu.")
+    : d.backup || last?.mode === "failover" ? t("Switched to a backup route.", "Đã chuyển sang tuyến dự phòng.")
+    : held && d.guard === "tool_exchange" ? t("An unfinished tool exchange needs the same model.", "Giữ nguyên model để hoàn tất lượt gọi công cụ đang dở.")
+    : held || last?.mode === "pinned" ? t("Kept this model to continue the session.", "Giữ model để tiếp tục phiên hiện tại.")
+    : ["discover","explore","recheck"].includes(last?.mode) ? t("Selected for exploration.", "Được chọn để thăm dò.")
+    : t("Highest ranked eligible model.", "Model xếp đầu trong nhóm đủ điều kiện.");
+  return <>
+    <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-1">
+      <div className="flex flex-wrap items-center gap-2">
+        <strong className="text-lg font-semibold [overflow-wrap:anywhere]">{model ?? t("No selection", "Chưa chọn model")}</strong>
+        {last?.status && <span className={"text-xs font-medium " + (last.status >= 200 && last.status < 300 ? "text-emerald-700 dark:text-emerald-400" : "text-red-500")}>HTTP {last.status}</span>}
+      </div>
+    </div>
+    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[13px]">
+      <p>{message}</p>
+      {d && <span className="text-xs text-text-muted">{d.images || 0} {t("images","ảnh")} · {t("Est. context", "Ngữ cảnh ước tính")} {d.budget?.toLocaleString()} tokens</span>}
+    </div>
+  </>;
 }

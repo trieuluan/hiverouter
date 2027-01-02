@@ -89,24 +89,31 @@ recheck, pinned or failover. A model with at least three weighted outcomes,
 a pass rate below 30% and a recent failed check cools down for one hour on
 new tasks. Transport success alone does not count as a verified result.
 
-## Optional HiveDeck feedback
+## HiveDeck measurements
 
-Enable recording and **Accept verified feedback from keys**. Use a dedicated
-active key for the loopback client. Configure HIVEDECK_ROUTER_API_KEY in the
-HiveDeck server environment, enable project recording and sharing, then select
-an advertised Auto policy. The key must be authorized for its candidate models.
+Enable Auto, local recording and **Accept verified feedback from API keys**.
+HiveDeck uses its existing authorized project client on loopback. Local
+operational requests still skip exploration and historical ratings.
 
-GET /api/routing/capabilities reports enabled policies and feedback availability.
-POST /api/routing/feedback/v1 accepts a structured result for a successful
-request made with the same key within seven days. Use the response header
-x-hiverouter-request-id, one stable event UUID and increasing integer revisions.
-A verdict of unknown withdraws the quality signal. The endpoint rejects extra
-fields. HiveDeck attributes a verified execution once, using the first Auto
-receipt when all successful inference turns identify the same model and port.
-HiveDeck supplies the x-hiverouter-role header and the matching optional role
-field in feedback. A completed Captain turn sends an unknown verdict until
-a validated review acceptance exists. Reopening withdraws that signal.
-Mixed or unattributable executions are skipped. No prompts, code, logs or task descriptions are needed.
+POST /api/routing/feedback/observations records one outcome per attributed
+execution against the first successful Auto request. The key and role must
+match a stored receipt under seven days old. Only a structured Crew test,
+an owner-approved Crew plan on a planning receipt or a validated Captain
+acceptance counts. The endpoint accepts requestId, eventId, revision, role,
+phase, evidenceKind and verdict. Replaying an identical revision is safe.
+A higher revision with unknown withdraws the result. Unknown, blocked or
+unattributable work earns no credit. No transcript or project data is needed.
+
+The dashboard computes pass rates from the retained, scoped observations.
+A large call count can coexist with zero checks. These measurements are
+deleted with their attempts and never enter model scores, cooldowns or
+exploration. Select a role and task to compare results across keys. Latest
+request uses that request's key, role and task. The table rechecks live
+eligibility and notes changed exclusion reasons for newly saved decisions.
+
+The separate legacy POST /api/routing/feedback/v1 endpoint still accepts
+ranking feedback for clients that explicitly use it. Do not use that endpoint
+as a fallback for measurements.
 
 ## Optional backup combo
 
@@ -144,9 +151,9 @@ Missing data contributes no bonus or penalty. The last successful snapshot
 is kept in auto-aider.json in the data directory.
 
 The estimate carries the weight of four verified outcomes. Recent verified
-results for that task gradually take precedence. The quality field stays
-empty until a verdict exists. Expand Why in any eligible row to inspect
-the score components. Best resolves ties by verified evidence, benchmark
+results for that task gradually take precedence. The ranking estimate stays
+empty until a ranking verdict exists. Expand a row and its explanation to
+inspect the score components. Best resolves ties by verified evidence, benchmark
 availability, reliability and model ID. Other policies break ties by price
 and model ID. With learning enabled, the dashboard shows the last decision
 for each policy, including the task, attempts, top candidates, exclusions

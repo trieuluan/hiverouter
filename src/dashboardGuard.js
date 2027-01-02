@@ -225,7 +225,7 @@ export async function proxy(request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  if (isPublicLlmApi(pathname) || pathname === "/api/routing/feedback/v1" || pathname === "/api/routing/capabilities") {
+  if (isPublicLlmApi(pathname) || pathname === "/api/routing/feedback/v1" || pathname === "/api/routing/feedback/observations" || pathname === "/api/routing/capabilities") {
     if (await canAccessPublicLlmApi(request)) return NextResponse.next();
     return NextResponse.json({ error: "API key required for remote API access" }, { status: 401 });
   }

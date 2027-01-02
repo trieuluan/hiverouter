@@ -103,10 +103,31 @@ export async function GET(request) {
       }
     }
   }
-  if (detail) delete detail.constraints;
+  // Match the key, role and task of the snapshot, even in the unfiltered latest view.
+  const observedRole = runtime ? saved?.role : role;
+  const observedTask = runtime ? detail?.task : task;
+  const results = new Map();
+  if (observedTask && !missing && !unavailable) {
+    for (const row of db.all(`SELECT a.model, SUM(o.verdict='pass') AS passed,
+        SUM(o.verdict='fail') AS failed, SUM(o.verdict='unknown') AS withdrawn
+      FROM auto_observations o JOIN auto_attempts a ON a.id=o.request AND a.client=o.client
+      WHERE (? IS NULL OR a.client=?) AND (? IS NULL OR a.role=?) AND a.task=?
+      GROUP BY a.model`, [scope, scope, observedRole, observedRole, observedTask])) {
+      const { model, ...counts } = row;
+      results.set(model, counts);
+    }
+  }
+  // Return only reasons for visible rows. Live eligibility may have changed.
+  const snapshot = runtime ? detail?.rejections : null;
+  if (detail) {
+    delete detail.constraints;
+    delete detail.rejections;
+  }
   return Response.json({
     keys: keys.map(({id,name}) => ({ id, name })),
     decision: saved ? { at: saved.at, ...detail } : null,
+    operational: Boolean(constraints?.operational),
+    observedRole, observedTask,
     runtime, used, missing: Boolean(missing),
     task,
     rows: rows.map(({ id, rank, limits, observedInput, samples, ms, price, reason, quality, ranking }) => ({
@@ -114,6 +135,8 @@ export async function GET(request) {
       rank,
       limits,
       observedInput,
+      originalReason: snapshot && Object.hasOwn(snapshot, id) ? snapshot[id] : null,
+      observations: results.get(id) ?? { passed: 0, failed: 0, withdrawn: 0 },
       samples,
       ms,
       price,

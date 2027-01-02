@@ -916,3 +916,55 @@ it("does not retry the base and extended routes as independent backends", async 
   await route(send, {max_tokens:100});
   expect(send.mock.calls.map(([m]) => m.model)).toEqual(["base","other"]);
 });
+
+import { POST as observe } from "../../src/app/api/routing/feedback/observations/route.js";
+
+it("keeps scoped observations isolated from all ranking policies and revises once", async () => {
+  const headers = { "x-api-key": "one", "x-hiverouter-role": "crew", "x-hiverouter-task": "coding", "x-hiverouter-strategy": "operational" };
+  const call = () => dispatchAuto({
+    request: new Request("http://localhost", { headers }), body: {}, required: [],
+    settings: {}, policy: "best", access: ["test/a"], send: async () => new Response("ok"),
+  });
+  const first = await call();
+  const second = await call();
+  const payload = {
+    eventId: crypto.randomUUID(), requestId: first.headers.get("x-hiverouter-request-id"),
+    verdict: "pass", role: "crew", phase: "implementation", evidenceKind: "test", revision: 1,
+  };
+  const post = async (patch = {}, key = "one") => (await observe(new Request("http://localhost", {
+    method: "POST", headers: { "x-api-key": key }, body: JSON.stringify({ ...payload, ...patch }),
+  }))).status;
+  const query = async (task = "latest", role = "crew") => (await GET(new Request(
+    "http://localhost/api/routing?model=auto/best&task=" + task + "&role=" + role, { headers },
+  ))).json();
+  const before = await query();
+  expect(before.operational).toBe(true);
+  expect(await post({}, "two")).toBe(404);
+  expect(await post({ log: "no" })).toBe(400);
+  expect(await post({ phase: "review", evidenceKind: "acceptance", role: "captain" })).toBe(409);
+  expect(await post()).toBe(204);
+  expect(await post()).toBe(204);
+  expect(await post({ requestId: second.headers.get("x-hiverouter-request-id") })).toBe(409);
+  expect(await post({ verdict: "fail" })).toBe(409);
+  const after = await query();
+  expect(after.rows[0].observations).toEqual({ passed: 1, failed: 0, withdrawn: 0 });
+  expect(after.rows[0].ranking.score).toBe(before.rows[0].ranking.score);
+  expect((await query("coding")).rows[0].quality).toBeNull();
+  expect((await query("general")).rows[0].observations.passed).toBe(0);
+  expect((await query("coding","captain")).rows[0].observations.passed).toBe(0);
+  expect(await post({ verdict: "unknown", revision: 2 })).toBe(204);
+  expect(await post()).toBe(409);
+  expect((await query()).rows[0].observations).toEqual({ passed: 0, failed: 0, withdrawn: 1 });
+  ctx.db.run("DELETE FROM auto_attempts");
+  expect(ctx.db.get("SELECT count(*) n FROM auto_observations").n).toBe(0);
+});
+
+it("distinguishes historical exclusions from live eligibility without exposing the saved map", async () => {
+  ctx.tools = false;
+  await crew({tools: [{}]});
+  ctx.tools = true;
+  const view = await latest({"x-api-key":"one"});
+  expect(view.decision.rejections).toBeUndefined();
+  expect(view.rows.find(m => m.id === "test/a")).toMatchObject({originalReason: "Missing tools"});
+  expect(view.rows.find(m => m.id === "test/a").reason).toBeFalsy();
+});

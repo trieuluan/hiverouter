@@ -72,6 +72,12 @@ export async function store() {
   db.run("CREATE TABLE IF NOT EXISTS auto_decisions (client TEXT, policy TEXT, at INTEGER, detail TEXT, PRIMARY KEY(client,policy))");
   db.run(`CREATE TABLE IF NOT EXISTS auto_role_decisions (
     client TEXT, policy TEXT, role TEXT, at INTEGER, detail TEXT, PRIMARY KEY(client,policy,role))`);
+  // Dashboard measurements never enter auto_attempts.verdict or rankModels.
+  db.run(`CREATE TABLE IF NOT EXISTS auto_observations (
+    request TEXT PRIMARY KEY, client TEXT NOT NULL, event TEXT NOT NULL,
+    revision INTEGER NOT NULL, verdict TEXT NOT NULL, UNIQUE(client,event))`);
+  db.run(`CREATE TRIGGER IF NOT EXISTS prune_auto_observations AFTER DELETE ON auto_attempts
+    BEGIN DELETE FROM auto_observations WHERE request=OLD.id; END`);
   initialized.add(db);
   return db;
 }
@@ -122,6 +128,7 @@ export async function candidates(options, access, client, unavailable = null, pa
     const key = provider + "/" + model;
     const backend = JSON.stringify([provider, m.upstreamModelId || model]);
     const reject = incompatibility => {
+      options.rejections?.set(m.id, incompatibility);
       unavailable?.add(key);
       if (options.includeUnavailable || incompatibility.startsWith("Missing ") || incompatibility === "Review only") {
         pool.push({ id: m.id, provider, model, backend, limits, incompatibility });
@@ -276,8 +283,9 @@ export async function dispatchAuto({
   // Retain only routing constraints, never the input, tool definitions or session ID.
   const constraints = { features, operational, needs, background, sticky: pin?.id ?? null,
     minContext: requiredContext(budget, contextMarker) };
+  const rejections = new Map();
   const ranked = await candidates(
-    { ...constraints, scope: settings.autoScope, policy, role, task, maxPrice: settings.autoMaxPrice },
+    { ...constraints, rejections, scope: settings.autoScope, policy, role, task, maxPrice: settings.autoMaxPrice },
     access,
     client,
     excluded,
@@ -331,7 +339,10 @@ export async function dispatchAuto({
     if (leaders.size === 3) break;
   }
   const detail = { role, task, attempts: [], excluded: {}, alternatives: [...leaders.values()] };
-  for (const m of ranked) if (m.reason) detail.excluded[m.reason] = (detail.excluded[m.reason] || 0) + 1;
+  // Preserve transient exclusions, even when cooldowns expire before the dashboard refreshes.
+  for (const m of ranked) if (m.reason) rejections.set(m.id, m.reason);
+  for (const label of rejections.values()) detail.excluded[label] = (detail.excluded[label] || 0) + 1;
+  detail.rejections = Object.fromEntries(rejections);
   if (paused.size) detail.paused = Object.fromEntries(paused);
   detail.constraints = constraints;
   detail.budget = budget;
